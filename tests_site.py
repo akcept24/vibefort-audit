@@ -7787,6 +7787,210 @@ _SRV_FLW.shutdown()
 S.send_telegram = _prev_tg_flw
 S.send_resend = _prev_resend_flw
 
+# ---------------------------------------------------------------------------
+# Audit fix wave (2026-11-27, AUD-P family): the six fixes from the
+# 2026-11-27 full system audit — subscription binding for the
+# Monitoring tier (AUD-A), attestation persistence (AUD-B), the
+# _admin_ok bytes comparison (AUD-C), and the is_global SSRF
+# predicate (AUD-D). Additions only; every pin above is untouched.
+STATE["resend_ok"] = True
+STATE["telegram_ok"] = True
+PLINK_MON = "plink_1Ua3lqL0Rfi91QqAZhEsUcOQ"
+
+
+def sub_sess(email, sub="sub_aud1", amount=7900, plink=PLINK_MON):
+    o = {"payment_status": "paid", "amount_total": amount,
+         "currency": "usd", "payment_intent": None,
+         "mode": "subscription", "subscription": sub,
+         "customer_details": {"email": email}}
+    if plink:
+        o["payment_link"] = plink
+    return o
+
+
+def order_col(oid, col):
+    c = db()
+    r = c.execute(f"SELECT {col} FROM orders WHERE id=?",
+                  (oid,)).fetchone()
+    c.close()
+    return r[0] if r else None
+
+
+# AUD-P1: a paid subscription session binds the single NEW
+# Monitoring order by email, records paid_sub + paid_event_id,
+# lands PAID and fires the monitor activation.
+oa1 = mk_order("audmon@test.dev", "Monitoring", 79)
+r = stripe_call(evt("evt_aud1"), sub_sess("audmon@test.dev"))
+check("AUD-P1 subscription session binds NEW Monitoring order",
+      r == (200, {"ok": True, "order_id": oa1})
+      and order_status(oa1) == "PAID"
+      and order_col(oa1, "paid_sub") == "sub_aud1"
+      and order_col(oa1, "paid_event_id") == "evt_aud1")
+check("AUD-P1b binding fires monitor activation",
+      count("monitors", "order_id=? AND active=1", (oa1,)) == 1
+      and count("events",
+                "order_id=? AND event='MONITOR_ACTIVATED'",
+                (oa1,)) == 1)
+
+# AUD-P2: a redelivery of the same subscription event is a quiet
+# duplicate — no second monitor, no second activation.
+r = stripe_call(evt("evt_aud1"), sub_sess("audmon@test.dev"))
+check("AUD-P2 duplicate subscription event -> no double activation",
+      r[1].get("duplicate") is True
+      and count("monitors", "order_id=?", (oa1,)) == 1
+      and count("events",
+                "order_id=? AND event='MONITOR_ACTIVATED'",
+                (oa1,)) == 1)
+
+# AUD-P11: the boot/tick sweep must not mis-settle a bound
+# subscription — its proof keys on paid_pi, so the subscription
+# path leaves no pi-less stripe_events link for it to judge; a
+# sweep after the bind leaves the order PAID, the monitor active
+# and fires no unmatched alert for the event.
+S.sweep_paid_side_effects()
+check("AUD-P11 sweep leaves a bound subscription untouched",
+      order_status(oa1) == "PAID"
+      and order_col(oa1, "paid_sub") == "sub_aud1"
+      and count("monitors", "order_id=? AND active=1", (oa1,)) == 1
+      and count("events",
+                "event='STRIPE_UNMATCHED' AND detail LIKE ?",
+                ("%event=evt_aud1%",)) == 0)
+
+# AUD-P3: two NEW Monitoring orders for the same email are
+# ambiguous — nothing binds, the unmatched alert fires.
+oa3a = mk_order("audamb@test.dev", "Monitoring", 79)
+oa3b = mk_order("audamb@test.dev", "Monitoring", 79)
+r = stripe_call(evt("evt_aud3"),
+                sub_sess("audamb@test.dev", sub="sub_aud3"))
+check("AUD-P3 ambiguous subscription -> no bind, unmatched alert",
+      r[1].get("matched") is False
+      and order_status(oa3a) == "NEW" and order_status(oa3b) == "NEW"
+      and order_col(oa3a, "paid_sub") is None
+      and count("monitors", "order_id IN (?,?)", (oa3a, oa3b)) == 0
+      and count("events",
+                "event='STRIPE_UNMATCHED' AND detail LIKE ?",
+                ("%event=evt_aud3%",)) == 1)
+
+# AUD-P4: no NEW Monitoring order for the email -> unmatched.
+r = stripe_call(evt("evt_aud4"),
+                sub_sess("audnone@test.dev", sub="sub_aud4"))
+check("AUD-P4 zero-match subscription -> unmatched alert",
+      r[1].get("matched") is False
+      and count("events",
+                "event='STRIPE_UNMATCHED' AND detail LIKE ?",
+                ("%event=evt_aud4%",)) == 1)
+
+# AUD-P5: customer.subscription.deleted deactivates the bound
+# order's active monitor and logs the cancellation.
+r = stripe_call(evt("evt_aud5", "customer.subscription.deleted"),
+                {"id": "sub_aud1"})
+check("AUD-P5 subscription.deleted deactivates the monitor",
+      r == (200, {"ok": True, "order_id": oa1})
+      and count("monitors", "order_id=? AND active=1", (oa1,)) == 0
+      and count("monitors", "order_id=? AND active=0", (oa1,)) == 1
+      and count("events",
+                "order_id=? AND event='SUBSCRIPTION_CANCELLED'",
+                (oa1,)) == 1)
+
+# AUD-P12: a redelivery of subscription.deleted under a NEW event
+# id is a quiet duplicate — no second SUBSCRIPTION_CANCELLED event
+# (the HQ alert sits behind the same gate), monitor stays off.
+r = stripe_call(evt("evt_aud12", "customer.subscription.deleted"),
+                {"id": "sub_aud1"})
+check("AUD-P12 duplicate subscription.deleted -> no second event",
+      r == (200, {"ok": True, "order_id": oa1, "duplicate": True})
+      and count("events",
+                "order_id=? AND event='SUBSCRIPTION_CANCELLED'",
+                (oa1,)) == 1
+      and count("monitors", "order_id=? AND active=1", (oa1,)) == 0)
+
+# AUD-P6: an unknown subscription's deletion is log-only, ack 200.
+r = stripe_call(evt("evt_aud6", "customer.subscription.deleted"),
+                {"id": "sub_unknown_aud"})
+check("AUD-P6 unknown subscription.deleted -> ack 200, no match",
+      r == (200, {"ok": True, "matched": False}))
+
+# AUD-P7: the no-pi rule still refuses a NON-subscription session
+# without a payment_intent (the one-time contract is unchanged).
+oa7 = mk_order("audnopi@test.dev", "Deep Scan", 29)
+r = stripe_call(evt("evt_aud7"),
+                sess(2900, "audnopi@test.dev", pi=None))
+check("AUD-P7 no-pi non-subscription session still unmatched",
+      r[1].get("matched") is False and order_status(oa7) == "NEW")
+
+# AUD-P8: the /api/brief insert persists the attestation —
+# authorized_at is written and equals the order's created_at.
+import http.client as _hcAUD
+import http.server as _hsAUD
+import threading as _thAUD
+
+_SRV_AUD = _hsAUD.ThreadingHTTPServer(("127.0.0.1", 0), S.Handler)
+_PORT_AUD = _SRV_AUD.server_address[1]
+_thAUD.Thread(target=_SRV_AUD.serve_forever,
+              kwargs={"poll_interval": 0.05}, daemon=True).start()
+_conn = _hcAUD.HTTPConnection("127.0.0.1", _PORT_AUD, timeout=30)
+_conn.request("POST", "/api/brief", body=json.dumps(
+    {"name": "Aud Eight", "email": "audeight@test.dev",
+     "url": "https://example.com", "tier": "Quick Audit",
+     "notes": "", "authorized": True}).encode(),
+    headers={"Content-Type": "application/json"})
+_resp = _conn.getresponse()
+_resp.read()
+_conn.close()
+check("AUD-P8 brief insert writes authorized_at = created_at",
+      _resp.status == 200
+      and _flw_order("audeight@test.dev") is not None
+      and _flw_order("audeight@test.dev")["authorized_at"]
+      and _flw_order("audeight@test.dev")["authorized_at"]
+      == _flw_order("audeight@test.dev")["created_at"])
+_SRV_AUD.shutdown()
+
+# AUD-P9: a non-ASCII X-Admin-Token is refused with 404, not a
+# 500-raising TypeError inside compare_digest.
+S.ADMIN_TOKEN = "catalog-admin"
+
+
+class FakeSelfAUD(S.Handler):
+    def __init__(self, token):
+        self.replies = []
+        self.headers = {"X-Admin-Token": token}
+
+    def _send_json(self, code, payload):
+        self.replies.append((code, payload))
+
+
+_fsa = FakeSelfAUD("tökén—✗")
+S.Handler._api_admin_get(_fsa, "/api/orders")
+check("AUD-P9 non-ASCII admin token -> 404",
+      _fsa.replies[-1][0] == 404)
+
+# AUD-P10: the scan SSRF guard rejects a CGNAT address (which the
+# old flag denylist let through) and still passes a public one.
+import socket as _sockAUD
+
+_real_gai = _sockAUD.getaddrinfo
+
+
+def _fake_gai(ip):
+    def _f(host, port, *a, **k):
+        return [(_sockAUD.AF_INET, _sockAUD.SOCK_STREAM, 6, "",
+                 (ip, 0))]
+    return _f
+
+
+try:
+    _sockAUD.getaddrinfo = _fake_gai("100.64.0.1")
+    _ips, _err = S._resolve_ips("cgnat.example")
+    check("AUD-P10a CGNAT 100.64.0.1 target rejected by scan guard",
+          _ips is None and _err is not None
+          and "non-public" in _err)
+    _sockAUD.getaddrinfo = _fake_gai("8.8.8.8")
+    _ips, _err = S._resolve_ips("public.example")
+    check("AUD-P10b public target passes the scan guard",
+          _err is None and [str(i) for i in _ips] == ["8.8.8.8"])
+finally:
+    _sockAUD.getaddrinfo = _real_gai
+
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} catalog checks pass")
 if failed:

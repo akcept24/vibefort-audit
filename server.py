@@ -155,7 +155,9 @@ def db_connect():
     for col, ddl in (("amount", "INTEGER DEFAULT 0"),
                      ("tg_sent", "INTEGER DEFAULT 0"),
                      ("paid_event_id", "TEXT"),
-                     ("paid_pi", "TEXT")):
+                     ("paid_pi", "TEXT"),
+                     ("paid_sub", "TEXT"),
+                     ("authorized_at", "TEXT")):
         if col not in cols:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
     conn.execute("""CREATE TABLE IF NOT EXISTS events(
@@ -253,6 +255,15 @@ def db_connect():
             "ON orders(paid_pi) WHERE paid_pi IS NOT NULL")
     except Exception as e:
         log(f"paid_pi unique index not created: {e!r}")
+    try:
+        # Audit fix wave (2026-11-27, AUD-A): the subscription
+        # fence — one Stripe subscription can win exactly ONE
+        # order, atomically, across processes, mirroring paid_pi.
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_paid_sub "
+            "ON orders(paid_sub) WHERE paid_sub IS NOT NULL")
+    except Exception as e:
+        log(f"paid_sub unique index not created: {e!r}")
     conn.execute("""CREATE TABLE IF NOT EXISTS fulfilment_requests(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         order_id INTEGER UNIQUE NOT NULL,
@@ -1514,8 +1525,11 @@ def _resolve_ips(host):
         return None, "host does not resolve: no addresses"
     if os.environ.get("VF_ALLOW_PRIVATE_TARGETS") != "1":
         for ip in ips:
-            if ip.is_private or ip.is_loopback or ip.is_link_local or \
-                    ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            # Audit fix wave (2026-11-27, AUD-D): a single
+            # is_global test replaces the flag denylist — CGNAT
+            # 100.64.0.0/10 passed every denylist flag yet is
+            # not globally reachable.
+            if not ip.is_global:
                 return None, f"target resolves to non-public address {ip}"
     return ips, None
 
@@ -2416,7 +2430,12 @@ class Handler(BaseHTTPRequestHandler):
             return False
         import hmac
         given = self.headers.get("X-Admin-Token") or ""
-        return hmac.compare_digest(given, ADMIN_TOKEN)
+        # Audit fix wave (2026-11-27, AUD-C): compare as bytes —
+        # compare_digest on str raises TypeError for a non-ASCII
+        # header value, which surfaced as a 500 instead of the
+        # contractual 404 for a bad token.
+        return hmac.compare_digest(given.encode("utf-8", "replace"),
+                                   ADMIN_TOKEN.encode("utf-8"))
 
     # -- routing ---------------------------------------------------------------
     def do_GET(self):
@@ -2612,10 +2631,24 @@ class Handler(BaseHTTPRequestHandler):
         etype = event.get("type") or ""
         eid = event.get("id") or ""
         if etype not in ("checkout.session.completed",
-                         "checkout.session.async_payment_succeeded"):
+                         "checkout.session.async_payment_succeeded",
+                         "customer.subscription.deleted"):
             self._send_json(200, {"ok": True, "ignored": etype})
             return
         session = (event.get("data") or {}).get("object") or {}
+        if etype == "customer.subscription.deleted":
+            # Audit fix wave (2026-11-27, AUD-A): a cancelled
+            # Monitoring subscription deactivates its monitor.
+            # The object is the subscription itself (no
+            # payment_status); ack 200 on every settled outcome.
+            try:
+                self._stripe_subscription_deleted(event, session)
+            except Exception as e:
+                log(f"stripe subscription.deleted failed for "
+                    f"{eid}: {e!r}")
+                self._send_json(500, {"ok": False,
+                                      "error": "processing"})
+            return
         if session.get("payment_status") != "paid":
             self._send_json(200, {"ok": True, "ignored": "not paid"})
             return
@@ -2627,6 +2660,222 @@ class Handler(BaseHTTPRequestHandler):
             # Stripe retries the event from scratch.
             log(f"stripe webhook processing failed for {eid}: {e!r}")
             self._send_json(500, {"ok": False, "error": "processing"})
+
+    def _stripe_subscription_deleted(self, event, sub_obj):
+        """AUD-A: customer.subscription.deleted — find the order
+        bound to this subscription (orders.paid_sub), deactivate
+        its active monitor(s) (the monitors.active flag is the
+        deactivation mechanism: the monitor loop only runs
+        active=1 rows), log the order event and alert HQ through
+        the existing seams. An unknown subscription is log-only.
+        Always settles; the caller acks 200."""
+        eid = event.get("id") or ""
+        sub_id = sub_obj.get("id") or ""
+        if not sub_id:
+            log(f"stripe subscription.deleted without id: event={eid}")
+            self._send_json(200, {"ok": True, "ignored": "no sub id"})
+            return
+        conn = db_connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            orow = conn.execute(
+                "SELECT * FROM orders WHERE paid_sub=?",
+                (sub_id,)).fetchone()
+        finally:
+            conn.close()
+        if orow is None:
+            log(f"stripe subscription.deleted for unknown "
+                f"subscription {sub_id} (event={eid}); no order bound")
+            self._send_json(200, {"ok": True, "matched": False})
+            return
+        order = dict(orow)
+        with _db_lock:
+            conn = db_connect()
+            try:
+                cur = conn.execute(
+                    "UPDATE monitors SET active=0 WHERE order_id=? "
+                    "AND active=1", (order["id"],))
+                conn.commit()
+                deactivated = cur.rowcount
+            finally:
+                conn.close()
+        if deactivated == 0:
+            # Idempotence (Sol seam pass 2026-11-27, invariant I4):
+            # a redelivery under a NEW event id, or a cancellation
+            # for an order whose monitors are already off, changes
+            # nothing — the SUBSCRIPTION_CANCELLED event and the HQ
+            # alert fire only on the delivery that actually
+            # deactivated a monitor.
+            self._send_json(200, {"ok": True, "order_id": order["id"],
+                                  "duplicate": True})
+            return
+        log_event(order["id"], "SUBSCRIPTION_CANCELLED",
+                  f"event={eid} sub={sub_id} "
+                  f"monitors_deactivated={deactivated}")
+        # HQ alert through the existing alert seam (the brief /
+        # HQ email + Telegram senders, gated like other order mail).
+        _gated_send(
+            order["id"], send_resend, ALERT_EMAIL,
+            f"Monitoring subscription cancelled — order "
+            f"#{order['id']}",
+            f"ShipAudit Lab: the Monitoring subscription {sub_id} "
+            f"for order #{order['id']} ({order['email']}) was "
+            f"cancelled in Stripe; {deactivated} active monitor(s) "
+            f"deactivated.")
+        _gated_send(
+            order["id"], send_telegram,
+            f"ShipAudit Lab: Monitoring subscription cancelled — "
+            f"order #{order['id']} ({order['email']}); "
+            f"{deactivated} monitor(s) deactivated.")
+        self._send_json(200, {"ok": True, "order_id": order["id"]})
+
+    def _stripe_bind_subscription(self, event, claim, state,
+                                  existing, sub_id, email, amount,
+                                  currency):
+        """AUD-A: bind a paid subscription checkout session to the
+        single NEW Monitoring order for the payer email. Settles
+        every outcome for this delivery (bind, duplicate or
+        unmatched) and sends the reply. Exactly-once rests on the
+        stripe_events claim (held by the caller), the paid_sub
+        partial unique index, and transition_order_status's guarded
+        update: a redelivery finds the paid_sub record and acks as
+        a duplicate without re-firing any side effect.
+
+        The event is deliberately NOT linked to the order in
+        stripe_events (unlike the one-time flow): the boot/tick
+        sweep keys its payment proof on paid_pi, so a linked
+        pi-less event would be mis-settled there as unmatched —
+        both while NEW (the linked-NEW arm) and after PAID (the
+        receipt arm). The recovery evidence for a subscription is
+        instead the paid_sub record itself (committed atomically
+        with the PAID status) plus the STRIPE_PAID terminal log,
+        which the caller's dedupe consult already honours."""
+        eid = event.get("id") or ""
+
+        def _by_sub():
+            conn = db_connect()
+            conn.row_factory = sqlite3.Row
+            try:
+                r = conn.execute(
+                    "SELECT * FROM orders WHERE paid_sub=?",
+                    (sub_id,)).fetchone()
+                return dict(r) if r is not None else None
+            finally:
+                conn.close()
+
+        def _finish(order, race):
+            log_event(order["id"], "STRIPE_PAID",
+                      f"event={eid} amount={amount} "
+                      f"tier=Monitoring sub={sub_id} race={race}")
+            if not _ensure_paid_receipt(order, amount):
+                raise RuntimeError("receipt send failed")
+            _sp_key = f"paidping:{order['id']}"
+            _sp_token = _claim_event_lock(
+                _sp_key, "payment-matched-ping")
+            if _sp_token is not None:
+                _sp_res = _gated_send(
+                    order["id"], send_telegram,
+                    f"ShipAudit Lab: Stripe payment matched "
+                    f"— order #{order['id']} (Monitoring, "
+                    f"${amount / 100:,.2f}) marked PAID "
+                    f"automatically.")
+                if _sp_res is None:
+                    _release_event_lock(_sp_key, _sp_token)
+            self._send_json(200, {"ok": True,
+                                  "order_id": order["id"]})
+
+        def _dup_ack(order):
+            if order["status"] != "NEW":
+                ensure_paid_side_effects(order)
+                if not _ensure_paid_receipt(order, amount):
+                    raise RuntimeError("receipt resend failed")
+            log_event(order["id"], "STRIPE_DUP_EVENT",
+                      f"event={eid} sub={sub_id} already matched "
+                      "to this order")
+            self._send_json(200, {"ok": True, "duplicate": True})
+
+        # Already bound: this subscription won its order on an
+        # earlier delivery — never activate twice.
+        bound = _by_sub()
+        if bound is not None:
+            if bound["status"] == "NEW":
+                # Defensive: paid_sub is committed atomically with
+                # the PAID status, so this is unreachable in the
+                # normal flow; finish the transition if ever seen.
+                if transition_order_status(
+                        bound, "PAID", paid_event_id=eid,
+                        paid_sub=sub_id):
+                    _finish(bound, "recovered")
+                    return
+                bound = _by_sub()
+            _dup_ack(bound)
+            return
+        if state == "done":
+            # A terminal log (STRIPE_PAID / STRIPE_UNMATCHED) for
+            # this event already exists — subscription events are
+            # never linked (see the docstring), so "done" can only
+            # come from that log, and the bound case was handled
+            # above. Ack as a duplicate; nothing re-fires.
+            self._send_json(200, {"ok": True, "duplicate": True})
+            return
+        # Candidate selection: exactly one NEW Monitoring order
+        # for the payer email (the one-time flow's rule).
+        order = None
+        ambiguous = False
+        if email:
+            conn = db_connect()
+            conn.row_factory = sqlite3.Row
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM orders WHERE status='NEW' AND "
+                    "tier='Monitoring' AND lower(email)=? ORDER BY id",
+                    (email,)).fetchall()
+            finally:
+                conn.close()
+            if len(rows) == 1:
+                order = dict(rows[0])
+            elif len(rows) > 1:
+                ambiguous = True
+        if order is not None:
+            # No stripe_events link for subscriptions (see the
+            # docstring): the transition itself commits paid_sub
+            # atomically with the status, and that record is the
+            # recovery evidence a redelivery consults.
+            won = transition_order_status(
+                order, "PAID", paid_event_id=eid, paid_sub=sub_id)
+            if not won:
+                bound = _by_sub()
+                if bound is not None:
+                    _dup_ack(bound)
+                    return
+                # A genuinely different winner claimed the order:
+                # this subscription is unmatched, settled through
+                # the same single-fire alert as every other
+                # unmatched payment.
+                _fire_unmatched_alert(
+                    eid,
+                    f"ShipAudit Lab: Stripe payment NOT matched "
+                    f"— order #{order['id']} was claimed by a "
+                    f"different payment (sub={sub_id}, "
+                    f"amount={amount}, email={email}, "
+                    f"event={eid}); it needs a manual match or "
+                    f"refund.",
+                    f"event={eid} lost-claim order={order['id']} "
+                    f"sub={sub_id} amount={amount}")
+                self._send_json(200, {"ok": True, "matched": False})
+                return
+            _finish(order, "won")
+            return
+        _fire_unmatched_alert(
+            eid,
+            f"ShipAudit Lab: Stripe payment NOT matched — "
+            f"tier=Monitoring email={email} amount={amount} "
+            f"currency={currency} ambiguous={ambiguous} "
+            f"event={eid}. Match it manually in the admin register.",
+            f"event={eid} tier=Monitoring email={email} "
+            f"amount={amount} currency={currency} "
+            f"ambiguous={ambiguous}")
+        self._send_json(200, {"ok": True, "matched": False})
 
     def _stripe_process(self, event, session):
         # One delivery at a time: candidate selection, event linking
@@ -2742,6 +2991,39 @@ class Handler(BaseHTTPRequestHandler):
                             state = "incomplete"
             finally:
                 conn.close()
+        # Audit fix wave (2026-11-27, AUD-A): subscription checkout
+        # sessions (the Monitoring tier) carry NO payment_intent by
+        # design, so the no-pi rule below would send every
+        # Monitoring payment to the unmatched alert and
+        # activate_monitor would never fire. A session is bound
+        # here ONLY when mode == "subscription", it is paid (the
+        # caller checked payment_status), it carries a subscription
+        # id, and its tier resolves to Monitoring through the same
+        # plink+amount resolution the one-time flow uses below.
+        # The fence is orders.paid_sub (partial unique index),
+        # committed by transition_order_status in the same guarded
+        # update as paid_event_id. Every other no-pi session keeps
+        # the standing unmatched behaviour below, byte-identically.
+        sub_id = session.get("subscription")
+        if not pi and sub_id and \
+                session.get("mode") == "subscription":
+            _sub_plink = session.get("payment_link")
+            _sub_tier = None
+            if currency == "usd":
+                if _sub_plink:
+                    _ptier = PLINK_TO_TIER.get(_sub_plink)
+                    if _ptier and \
+                            TIER_PRICES[_ptier] * 100 == amount:
+                        _sub_tier = _ptier
+                else:
+                    _sub_tier = AMOUNT_TO_TIER.get(amount)
+            if _sub_tier == "Monitoring":
+                # The helper settles every outcome (bind, duplicate
+                # or unmatched) and answers for this delivery.
+                self._stripe_bind_subscription(
+                    event, claim, state, existing, sub_id, email,
+                    amount, currency)
+                return
         if not pi:
             # A paid session without a payment_intent can prove
             # nothing about which payment it was: by the standing
@@ -3321,11 +3603,17 @@ class Handler(BaseHTTPRequestHandler):
                         else f"${amount}")
         with _db_lock:
             conn = db_connect()
+            # Audit fix wave (2026-11-27, AUD-B): persist the
+            # authorization attestation — validate_brief has
+            # already guaranteed authorized is True on this path,
+            # so the attestation time is the order's creation time.
+            _created = utcnow()
             cur = conn.execute(
                 "INSERT INTO orders(created_at,name,email,url,tier,notes,"
-                "amount,status) VALUES(?,?,?,?,?,?,?,'NEW')",
-                (utcnow(), clean["name"], clean["email"], clean["url"],
-                 clean["tier"], clean["notes"], amount))
+                "amount,status,authorized_at) "
+                "VALUES(?,?,?,?,?,?,?,'NEW',?)",
+                (_created, clean["name"], clean["email"], clean["url"],
+                 clean["tier"], clean["notes"], amount, _created))
             order_id = cur.lastrowid
             conn.commit()
             conn.close()
@@ -3618,7 +3906,7 @@ class Handler(BaseHTTPRequestHandler):
 # activation day (the payload is the contract, not the channel).
 # ---------------------------------------------------------------------------
 def transition_order_status(row, new_status, paid_event_id=None,
-                            paid_pi=None):
+                            paid_pi=None, paid_sub=None):
     """The one status-transition path: DB update + event log + the
     PAID side effects (monitoring activation, Deep Scan fulfilment
     hook). Callers validate the move first (admin API: forward-only;
@@ -3626,7 +3914,13 @@ def transition_order_status(row, new_status, paid_event_id=None,
     webhook drives a NEW -> PAID move it passes the winning event's
     identity, committed in the SAME guarded update as the status:
     orders.paid_event_id / paid_pi are the authoritative record of
-    which payment won the order (Codex delta-7 finding 2)."""
+    which payment won the order (Codex delta-7 finding 2).
+
+    Audit fix wave (2026-11-27, AUD-A): a subscription checkout
+    carries no payment_intent by design, so its fence is
+    orders.paid_sub (the Stripe subscription id), committed in the
+    same guarded update under its own partial unique index. Callers
+    that pass no paid_sub get the pre-existing update exactly."""
     oid = row["id"]
     if row["status"] == "NEW" and new_status != "PAID" and \
             ORDER_STATUSES.index(new_status) > \
@@ -3668,6 +3962,17 @@ def transition_order_status(row, new_status, paid_event_id=None,
                 raise RuntimeError(
                     "paid_pi unique index unavailable; refusing "
                     "an unfenced payment transition")
+            if new_status == "PAID" and paid_sub is not None and \
+                    conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE "
+                        "type='index' AND "
+                        "name='idx_orders_paid_sub'").fetchone() \
+                    is None:
+                # AUD-A: the same fail-closed rule as paid_pi —
+                # no identity transition without the atomic fence.
+                raise RuntimeError(
+                    "paid_sub unique index unavailable; refusing "
+                    "an unfenced subscription transition")
             won = None
             if new_status == "PAID" and paid_pi is not None:
                 # The same payment must never win a second order
@@ -3679,13 +3984,22 @@ def transition_order_status(row, new_status, paid_event_id=None,
                     "id<>?", (paid_pi, oid)).fetchone()
                 if clash:
                     won = False
+            if won is None and new_status == "PAID" and \
+                    paid_sub is not None:
+                # AUD-A: the same rule for subscriptions — one
+                # subscription must never win a second order.
+                clash = conn.execute(
+                    "SELECT 1 FROM orders WHERE paid_sub=? AND "
+                    "id<>?", (paid_sub, oid)).fetchone()
+                if clash:
+                    won = False
             if won is None:
                 if new_status == "PAID" and paid_event_id is not None:
                     cur = conn.execute(
                         "UPDATE orders SET status=?, paid_event_id=?, "
-                        "paid_pi=? WHERE id=? AND status=?",
-                        (new_status, paid_event_id, paid_pi, oid,
-                         row["status"]))
+                        "paid_pi=?, paid_sub=? WHERE id=? AND status=?",
+                        (new_status, paid_event_id, paid_pi, paid_sub,
+                         oid, row["status"]))
                 else:
                     cur = conn.execute(
                         "UPDATE orders SET status=? WHERE id=? AND "
