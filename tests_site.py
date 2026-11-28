@@ -7991,6 +7991,52 @@ try:
 finally:
     _sockAUD.getaddrinfo = _real_gai
 
+# ---------------------------------------------------------------------------
+# FORM wave (2026-11-27): one-tap free-scan start. The separate
+# authorization checkbox on the free-scan form became clickwrap: an
+# attestation statement sits directly above the start button and
+# pressing the button is the confirmation. The /api/scan payload is
+# unchanged ({url, consent:true}); the paid brief forms keep their
+# real checkboxes (legal records for orders, LEGAL_SOURCE_AND_GUIDE
+# section 1(a)/(d), are order-scoped and untouched by this wave).
+
+# FORM-P1: the scan form carries the clickwrap attestation statement
+# verbatim and no checkbox anywhere inside the scan form.
+_frm0 = _html.index('id="scan-form"')
+_scanform = _html[_frm0:_html.index("</form>", _frm0)]
+check("FORM-P1 scan form: clickwrap statement present, no checkbox",
+      "By starting the scan you confirm this is your website or "
+      "you have the owner's permission to test it." in _scanform
+      and 'type="checkbox"' not in _scanform)
+
+# FORM-P2: the statement sits between the URL input and the start
+# button — directly above the button in reading order.
+check("FORM-P2 attestation statement directly above the start button",
+      _scanform.index('id="scan-url"')
+      < _scanform.index("By starting the scan you confirm")
+      < _scanform.index('type="submit"'))
+
+# FORM-P3: the submit path sends consent unconditionally (the button
+# press is the attestation) through the same payload shape as before,
+# and no checkbox lookup remains in app.js.
+check("FORM-P3 app.js submit sends consent:true, payload unchanged, "
+      "no consentBox",
+      "const consent = true;" in _appjs
+      and "JSON.stringify({ url, consent })" in _appjs
+      and "consentBox" not in _appjs)
+
+# FORM-P4: scan_authorization_missing survives with its new meaning —
+# it fires when the SERVER refuses a scan for missing consent (400,
+# consent error), e.g. from a stale client; the unticked-box gate
+# emission is retired with the checkbox. Bare-domain normalization
+# (trim + https:// prepend) is retained.
+check("FORM-P4 authorization-missing = server consent refusal; "
+      "bare-domain normalization kept",
+      "scan_authorization_missing" in _appjs
+      and "/consent/i.test" in _appjs
+      and "urlInput.value.trim()" in _appjs
+      and "'https://' + rawUrl" in _appjs)
+
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} catalog checks pass")
 if failed:

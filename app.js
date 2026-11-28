@@ -35,7 +35,7 @@ async function runScan(url, consent) {
   try {
     const resp = await fetch('/api/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, consent }) });
     const result = await resp.json();
-    if (!resp.ok || !result.ok) throw new Error(result.error || 'scan failed');
+    if (!resp.ok || !result.ok) { if (resp.status === 400 && /consent/i.test(result.error || '')) trackEvent('scan_authorization_missing'); throw new Error(result.error || 'scan failed'); }
     trackEvent('scan_started');
     return result;
   } catch (e) {
@@ -49,7 +49,7 @@ async function runScan(url, consent) {
 if (scanForm) scanForm.addEventListener('submit', async event => {
   trackEvent('scan_submit_clicked');
   event.preventDefault();
-  const urlInput = document.querySelector('#scan-url'); const consentBox = scanForm.querySelector('.check input'); const button = scanForm.querySelector('button'); const scanError = document.querySelector('#scan-error');
+  const urlInput = document.querySelector('#scan-url'); const button = scanForm.querySelector('button'); const scanError = document.querySelector('#scan-error');
   const showScanError = msg => { if (scanError) { scanError.textContent = msg; scanError.hidden = false; } };
   if (scanError) { scanError.hidden = true; scanError.textContent = ''; }
   // Accept the address the way people type it: a bare domain is normal.
@@ -60,8 +60,13 @@ if (scanForm) scanForm.addEventListener('submit', async event => {
   let parsedUrl = null;
   try { parsedUrl = new URL(rawUrl); } catch (e) { parsedUrl = null; }
   if (!parsedUrl || !parsedUrl.hostname || !parsedUrl.hostname.includes('.')) { trackEvent('scan_validation_failed'); showScanError("Enter your app's address — for example yourapp.com"); urlInput.focus(); return; }
-  if (!consentBox.checked) { trackEvent('scan_authorization_missing'); showScanError('Tick the box to confirm this is your site, then run the scan.'); consentBox.focus(); return; }
-  const url = rawUrl; const consent = consentBox.checked; button.disabled = true;
+  // Clickwrap: the attestation statement sits directly above the
+  // start button ("By starting the scan you confirm this is your
+  // website or you have the owner's permission to test it."), so
+  // pressing the button IS the confirmation. The payload is
+  // unchanged — consent:true, exactly what the checkbox sent — and
+  // the server still refuses any scan whose consent is not true.
+  const url = rawUrl; const consent = true; button.disabled = true;
   output.innerHTML = `<div class="scan-panel"><div class="scan-panel-head"><span>SURFACE CHECK / CHECKLIST</span><span>IN PROGRESS</span></div><div class="checklist">${checks.map((c,i)=>`<div data-check="${i}"><span>${String(i+1).padStart(2,'0')} / ${c}</span><b>WAITING</b></div>`).join('')}</div></div>`;
   try {
     const result = await runScan(url, consent);
