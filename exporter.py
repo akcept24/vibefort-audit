@@ -499,13 +499,16 @@ def write_atomic(inbox_dir, filename, data):
 
 # ---------------------------------------------------------------- export
 
-def export_once(db_path, inbox_dir, ledger_path):
+def export_once(db_path, inbox_dir, ledger_path,
+                site_db_path_env=None, vf_db_path_env=None):
     """One pass. Returns {"exported": n, "skipped": n, "errors": n}.
     Raises only for pass-level failures (misconfiguration, DB
     unreadable, inbox missing); per-row failures are counted and
     logged, never raised."""
     problem = config_problem({"db_path": db_path,
-                              "ledger_path": ledger_path})
+                              "ledger_path": ledger_path,
+                              "site_db_path_env": site_db_path_env,
+                              "vf_db_path_env": vf_db_path_env})
     if problem is not None:
         # Config guard, checked before ANY read or write: with
         # the ledger aimed at the DB itself, proceeding could
@@ -667,9 +670,17 @@ def run_loop(cfg, stop_event=None):
     while stop_event is None or not stop_event.is_set():
         try:
             try:
-                stats = export_once(cfg["db_path"],
-                                    cfg["inbox_dir"],
-                                    cfg["ledger_path"])
+                if ("site_db_path_env" in cfg
+                        or "vf_db_path_env" in cfg):
+                    stats = export_once(
+                        cfg["db_path"], cfg["inbox_dir"],
+                        cfg["ledger_path"],
+                        cfg.get("site_db_path_env"),
+                        cfg.get("vf_db_path_env"))
+                else:
+                    stats = export_once(cfg["db_path"],
+                                        cfg["inbox_dir"],
+                                        cfg["ledger_path"])
                 if stats["exported"] or stats["errors"]:
                     _safe_log(f"pass: {stats}")
                 try:

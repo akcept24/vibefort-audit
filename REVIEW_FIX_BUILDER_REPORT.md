@@ -44,3 +44,11 @@ Verification:
   coverage. Pins: GATE-P8..P9.
 - Post-delta-2 totals: site 226/226 catalog checks; exporter 38/38 exporter
   checks.
+
+## Delta-3 — 2026-12-02 REVIEW-FIX wave
+
+- F6: delta-2's DB-path divergence guard was bypassed on the production
+  loop path because `export_once` constructed a partial config dict without
+  the raw environment values. `run_loop` now threads those values into every
+  `export_once` pass, so a divergent `SITE_DB_PATH`/`VF_DB_PATH` refuses before
+  reads, writes, or heartbeat publication. Pin: CFG-P2.

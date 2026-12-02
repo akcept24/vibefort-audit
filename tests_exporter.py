@@ -1530,6 +1530,45 @@ def main():
     check("CFG-P1 matching raw DB env paths pass; divergent paths refuse",
           same_db_paths_ok and different_db_paths_refused)
 
+    # REVIEW-FIX delta-3 pin: the production loop must preserve the
+    # raw DB environment values when it invokes export_once, so a
+    # SITE_DB_PATH/VF_DB_PATH divergence refuses every pass before any
+    # inbox write or heartbeat publication.
+    dir_p2 = os.path.join(tmp, "caseP2")
+    os.makedirs(dir_p2)
+    inbox_p2 = os.path.join(dir_p2, "inbox")
+    os.makedirs(inbox_p2)
+    heartbeat_p2 = os.path.join(dir_p2, "exporter.heartbeat")
+    env_p2 = {
+        "SITE_DB_PATH": os.path.join(dir_p2, "site-a.db"),
+        "VF_DB_PATH": os.path.join(dir_p2, "site-b.db"),
+        "EXPORTER_INBOX_DIR": inbox_p2,
+        "EXPORTER_LEDGER_PATH": os.path.join(dir_p2, "ledger.json"),
+        "EXPORTER_HEARTBEAT_PATH": heartbeat_p2,
+        "EXPORTER_POLL_SEC": "0.01",
+    }
+    saved_env_p2 = {name: os.environ.get(name) for name in env_p2}
+    stop_p2 = threading.Event()
+    timer_p2 = threading.Timer(1.0, stop_p2.set)
+    try:
+        os.environ.update(env_p2)
+        cfg_p2 = exporter.config_from_env()
+        timer_p2.start()
+        exporter.run_loop(cfg_p2, stop_p2)
+    finally:
+        timer_p2.cancel()
+        for name, value in saved_env_p2.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+    check("CFG-P2 divergent raw DB env paths in run_loop publish no "
+          "heartbeat or fulfilment file",
+          not os.path.exists(heartbeat_p2)
+          and not any(name.startswith("fulfilment-")
+                      and name.endswith(".json")
+                      for name in os.listdir(inbox_p2)))
+
     failed = [n for n, ok in PASS if not ok]
     print(f"\n{len(PASS) - len(failed)}/{len(PASS)} exporter checks pass")
     if failed:
