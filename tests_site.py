@@ -8212,6 +8212,39 @@ check("GATE-P7 stale heartbeat permits Free scan but blocks paid brief",
       _g7_free[0] == 200 and _g7_free[1].get("ok") is True
       and _g7_paid[0] == 503)
 
+# REVIEW-FIX delta-2 pins: old paid work stops intake, while a failed
+# database health probe remains explicitly fail-open after a fresh heartbeat.
+with open(_gate_hb, "w") as _f:
+    _f.write(str(int(time.time())))
+_c = S.db_connect()
+_c.execute("DELETE FROM fulfilment_requests WHERE order_id=999999")
+_c.commit()
+_c.close()
+_p8 = mk_order("gate-p8@example.com", "Deep Scan", 29, status="PAID")
+_c = S.db_connect()
+_c.execute("UPDATE orders SET created_at=? WHERE id=?",
+           ("2000-01-01T00:00:00Z", _p8))
+_c.commit()
+_c.close()
+_p8_reason = S.intake_gate_closed_reason()
+_c = S.db_connect()
+_c.execute("DELETE FROM orders WHERE id=?", (_p8,))
+_c.commit()
+_c.close()
+check("GATE-P8 old PAID order closes intake for paid_backlog",
+      _p8_reason == "paid_backlog")
+
+with open(_gate_hb, "w") as _f:
+    _f.write(str(int(time.time())))
+_old_gate_db_path = S.DB_PATH
+S.DB_PATH = os.path.join(_block, "gate.db")
+try:
+    _p9_reason = S.intake_gate_closed_reason()
+finally:
+    S.DB_PATH = _old_gate_db_path
+check("GATE-P9 gate DB failure fails open after fresh heartbeat",
+      _p9_reason is None)
+
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} catalog checks pass")
 if failed:

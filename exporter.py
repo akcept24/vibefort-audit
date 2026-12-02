@@ -356,6 +356,14 @@ def config_problem(cfg):
     opens that name with "w" before the replace, truncating
     the DB). Either way the exporter must write NOTHING and
     idle instead."""
+    site_db_path_env = cfg.get("site_db_path_env")
+    vf_db_path_env = cfg.get("vf_db_path_env")
+    if (site_db_path_env and vf_db_path_env
+            and os.path.realpath(site_db_path_env)
+            != os.path.realpath(vf_db_path_env)):
+        return (f"SITE_DB_PATH {site_db_path_env!r} diverges from "
+                f"VF_DB_PATH {vf_db_path_env!r}; the exporter would "
+                "read a different database than the server writes")
     ledger_real = os.path.realpath(cfg["ledger_path"])
     tmp_real = os.path.realpath(ledger_tmp_path(cfg["ledger_path"]))
     db_real = os.path.realpath(cfg["db_path"])
@@ -373,6 +381,8 @@ def config_from_env():
     return {
         "db_path": _env("SITE_DB_PATH",
                         _env("VF_DB_PATH", "/data/vibefort.db")),
+        "site_db_path_env": os.environ.get("SITE_DB_PATH"),
+        "vf_db_path_env": os.environ.get("VF_DB_PATH"),
         "inbox_dir": _env("EXPORTER_INBOX_DIR", "/data/inbox"),
         "ledger_path": _env("EXPORTER_LEDGER_PATH",
                             "/data/exporter-ledger.json"),

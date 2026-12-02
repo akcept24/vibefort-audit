@@ -33,3 +33,14 @@ Verification:
   GATE-P7).
 - Post-delta totals: site 224/224 catalog checks; exporter 37/37 exporter
   checks.
+
+## Delta-2 — 2026-12-02 REVIEW-FIX wave
+
+- F4: `exporter.py:config_from_env` retains both raw DB environment values,
+  and `config_problem` now refuses an explicit `SITE_DB_PATH`/`VF_DB_PATH`
+  realpath divergence before the exporter can read a database other than the
+  one the server writes. Pin: CFG-P1.
+- F5: `tests_site.py` appends paid-backlog and database-check fail-open gate
+  coverage. Pins: GATE-P8..P9.
+- Post-delta-2 totals: site 226/226 catalog checks; exporter 38/38 exporter
+  checks.

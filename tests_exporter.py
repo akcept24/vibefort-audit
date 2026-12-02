@@ -1520,6 +1520,16 @@ def main():
     exporter.export_once = real_export_hb
     check("HB-P2 failing pass writes no heartbeat", not os.path.exists(hb))
 
+    # REVIEW-FIX delta-2 pin: the exporter may not silently select a
+    # different DB from the server when both DB env contracts are explicit.
+    cfg_p1 = {"db_path": db, "ledger_path": ledger,
+              "site_db_path_env": db, "vf_db_path_env": db}
+    same_db_paths_ok = exporter.config_problem(cfg_p1) is None
+    cfg_p1["vf_db_path_env"] = os.path.join(tmp, "other-site.db")
+    different_db_paths_refused = exporter.config_problem(cfg_p1) is not None
+    check("CFG-P1 matching raw DB env paths pass; divergent paths refuse",
+          same_db_paths_ok and different_db_paths_refused)
+
     failed = [n for n, ok in PASS if not ok]
     print(f"\n{len(PASS) - len(failed)}/{len(PASS)} exporter checks pass")
     if failed:
