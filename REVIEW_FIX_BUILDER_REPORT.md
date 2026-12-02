@@ -52,3 +52,15 @@ Verification:
   the raw environment values. `run_loop` now threads those values into every
   `export_once` pass, so a divergent `SITE_DB_PATH`/`VF_DB_PATH` refuses before
   reads, writes, or heartbeat publication. Pin: CFG-P2.
+
+## Delta-4 — 2026-12-02 REVIEW-FIX wave
+
+- F7: fulfilment request rows are immutable request records and never leave
+  `queued`; the intake queue check now reads fulfilment through the joined
+  order status, ignoring terminal `DELIVERED`/`RETEST` orders while retaining
+  orphaned and non-terminal queued work as a closed signal. Pins: GATE-P10..P11.
+- Post-delta-4 totals: site 228/228 catalog checks; exporter 39/39 exporter
+  checks. (Both suites re-run and confirmed by the parent agent; the
+  builder's own sandbox could not bind loopback for the site suite and
+  its Codex quota ended mid-run — code, pins and this section were
+  complete in the tree and verified as-is.)

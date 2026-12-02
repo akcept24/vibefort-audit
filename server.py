@@ -314,8 +314,11 @@ def intake_gate_closed_reason():
                            "%Y-%m-%dT%H:%M:%SZ")
         conn = db_connect()
         try:
-            if conn.execute("SELECT 1 FROM fulfilment_requests WHERE "
-                            "status=? AND created_at<? LIMIT 1",
+            if conn.execute("SELECT 1 FROM fulfilment_requests fr "
+                            "LEFT JOIN orders o ON o.id = fr.order_id "
+                            "WHERE fr.status=? AND fr.created_at<? "
+                            "AND (o.id IS NULL OR o.status NOT IN "
+                            "('DELIVERED','RETEST')) LIMIT 1",
                             ("queued", queued_before)).fetchone():
                 return "fulfilment_queue_stuck"
             if conn.execute("SELECT 1 FROM orders WHERE status=? AND "

@@ -8245,6 +8245,43 @@ finally:
 check("GATE-P9 gate DB failure fails open after fresh heartbeat",
       _p9_reason is None)
 
+# REVIEW-FIX delta-4 pins: fulfilment request rows remain queued after
+# delivery, so the intake gate reads their order state rather than treating
+# the request record itself as progress.
+with open(_gate_hb, "w") as _f:
+    _f.write(str(int(time.time())))
+_p10 = mk_order("gate-p10@example.com", "Deep Scan", 29, status="DELIVERED")
+_c = S.db_connect()
+_c.execute("INSERT INTO fulfilment_requests(order_id,kind,payload,status,created_at) VALUES(?,?,?,?,?)",
+           (_p10, "deep_scan", "{}", "queued", "2000-01-01T00:00:00Z"))
+_c.commit()
+_c.close()
+_p10_reason = S.intake_gate_closed_reason()
+_c = S.db_connect()
+_c.execute("DELETE FROM fulfilment_requests WHERE order_id=?", (_p10,))
+_c.execute("DELETE FROM orders WHERE id=?", (_p10,))
+_c.commit()
+_c.close()
+check("GATE-P10 old queued request for DELIVERED order leaves intake open",
+      _p10_reason is None)
+
+with open(_gate_hb, "w") as _f:
+    _f.write(str(int(time.time())))
+_p11 = mk_order("gate-p11@example.com", "Deep Scan", 29, status="PAID")
+_c = S.db_connect()
+_c.execute("INSERT INTO fulfilment_requests(order_id,kind,payload,status,created_at) VALUES(?,?,?,?,?)",
+           (_p11, "deep_scan", "{}", "queued", "2000-01-01T00:00:00Z"))
+_c.commit()
+_c.close()
+_p11_reason = S.intake_gate_closed_reason()
+_c = S.db_connect()
+_c.execute("DELETE FROM fulfilment_requests WHERE order_id=?", (_p11,))
+_c.execute("DELETE FROM orders WHERE id=?", (_p11,))
+_c.commit()
+_c.close()
+check("GATE-P11 old queued request for PAID order closes intake",
+      _p11_reason == "fulfilment_queue_stuck")
+
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} catalog checks pass")
 if failed:
