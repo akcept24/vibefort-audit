@@ -1492,6 +1492,34 @@ def main():
           and returned_z
           and not th_z.is_alive())
 
+    # REVIEW-FIX heartbeat pins: a successful pass publishes an atomic,
+    # current liveness marker; a pass-level failure publishes nothing.
+    hb = os.path.join(tmp, "exporter.heartbeat")
+    real_export_hb = exporter.export_once
+    class OnePass:
+        def __init__(self): self.calls = 0
+        def is_set(self): return self.calls > 0
+        def wait(self, _): self.calls += 1
+    stopper = OnePass()
+    exporter.export_once = lambda *a: {"exported": 0, "skipped": 0, "errors": 0}
+    exporter.run_loop({"db_path": db, "inbox_dir": inbox,
+                       "ledger_path": ledger, "heartbeat_path": hb,
+                       "poll_sec": 0.01}, stopper)
+    exporter.export_once = real_export_hb
+    try:
+        with open(hb) as f: hb_value = int(f.read().strip())
+    except Exception: hb_value = 0
+    check("HB-P1 successful pass writes fresh atomic heartbeat",
+          abs(time.time() - hb_value) <= 2)
+    os.unlink(hb)
+    stopper = OnePass()
+    exporter.export_once = lambda *a: (_ for _ in ()).throw(OSError("missing inbox"))
+    exporter.run_loop({"db_path": db, "inbox_dir": inbox,
+                       "ledger_path": ledger, "heartbeat_path": hb,
+                       "poll_sec": 0.01}, stopper)
+    exporter.export_once = real_export_hb
+    check("HB-P2 failing pass writes no heartbeat", not os.path.exists(hb))
+
     failed = [n for n, ok in PASS if not ok]
     print(f"\n{len(PASS) - len(failed)}/{len(PASS)} exporter checks pass")
     if failed:

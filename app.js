@@ -107,7 +107,7 @@ if (scanForm) scanForm.addEventListener('submit', async event => {
         const data = await resp.json().catch(() => ({}));
         if (!resp.ok || !data.ok) throw new Error('brief rejected');
         trackEvent('deep_scan_checkout_started');
-        window.location.href = CHECKOUT_URLS['Deep Scan'] + '?prefilled_email=' + encodeURIComponent(email);
+        window.location.href = data.pay_url || (CHECKOUT_URLS['Deep Scan'] + '?prefilled_email=' + encodeURIComponent(email));
       } catch (e) {
         showMiniError('Something went wrong sending your brief. Please try again, or email us directly at ' + CONTACT_EMAIL + '.');
         btn.disabled = false;
@@ -167,7 +167,7 @@ if (dialog) {
       const resp = await fetch('/api/brief', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: form.elements.name.value.trim(), email: form.elements.email.value.trim(), url: form.elements.url.value.trim(), tier: form.elements.tier.value, notes: form.elements.notes.value.trim(), authorized: form.elements.authorized.checked, company_website: form.elements.company_website ? form.elements.company_website.value : '' }) });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok || !data.ok) throw new Error('brief rejected');
-      document.querySelector('#brief-content').hidden = true; document.querySelector('#brief-success').hidden = false; const payBtn = document.querySelector('#brief-pay'); if (payBtn) { const u = form.dataset.checkoutUrl; if (u && u !== '#') { payBtn.href = u; payBtn.hidden = false; } else { payBtn.hidden = true; } } if (data.confirmation === 'failed') { const m = document.querySelector('#brief-success-mail'); if (m) m.textContent = 'Your brief is in — but the confirmation email could not be sent. We have your brief on file and will reply within one business day.'; }
+      document.querySelector('#brief-content').hidden = true; document.querySelector('#brief-success').hidden = false; const payBtn = document.querySelector('#brief-pay'); if (payBtn) { const u = data.pay_url || form.dataset.checkoutUrl; if (u && u !== '#') { payBtn.href = u; payBtn.hidden = false; } else { payBtn.hidden = true; } } if (data.confirmation === 'failed') { const m = document.querySelector('#brief-success-mail'); if (m) m.textContent = 'Your brief is in — but the confirmation email could not be sent. We have your brief on file and will reply within one business day.'; }
     } catch (e) {
       errBox.textContent = 'Something went wrong sending your brief. Please try again, or email us directly at ' + CONTACT_EMAIL + '.';
       errBox.hidden = false;

@@ -137,10 +137,7 @@ _webhook_lock = threading.RLock()
 
 def db_connect():
     path = DB_PATH
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-    except Exception:
-        path = os.path.join(BASE_DIR, "vibefort.db")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     conn = sqlite3.connect(path)
     conn.execute("""CREATE TABLE IF NOT EXISTS orders(
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -290,6 +287,72 @@ def db_connect():
     if "claimed_at" not in scols:
         conn.execute("ALTER TABLE stripe_events ADD COLUMN claimed_at REAL")
     return conn
+
+
+def intake_gate_closed_reason():
+    """Return the delivery-health reason, or None when paid intake is safe.
+
+    The heartbeat is deliberately checked before the database: an absent
+    sidecar is itself a closed signal.  Database trouble must not turn this
+    health check into a site outage, so that part is logged and fails open.
+    """
+    heartbeat = os.environ.get("VF_EXPORTER_HEARTBEAT",
+                               "/data/exporter.heartbeat")
+    try:
+        with open(heartbeat) as f:
+            beat = int(f.read().strip())
+        if time.time() - beat > 300:
+            return "exporter_heartbeat_stale"
+    except Exception:
+        return "exporter_heartbeat_stale"
+    try:
+        queued_before = (datetime.datetime.now(datetime.timezone.utc) -
+                         datetime.timedelta(hours=2)).strftime(
+                             "%Y-%m-%dT%H:%M:%SZ")
+        paid_before = (datetime.datetime.now(datetime.timezone.utc) -
+                       datetime.timedelta(hours=6)).strftime(
+                           "%Y-%m-%dT%H:%M:%SZ")
+        conn = db_connect()
+        try:
+            if conn.execute("SELECT 1 FROM fulfilment_requests WHERE "
+                            "status=? AND created_at<? LIMIT 1",
+                            ("queued", queued_before)).fetchone():
+                return "fulfilment_queue_stuck"
+            if conn.execute("SELECT 1 FROM orders WHERE status=? AND "
+                            "created_at<? LIMIT 1", ("PAID", paid_before)).fetchone():
+                return "paid_backlog"
+        finally:
+            conn.close()
+    except Exception as e:
+        log(f"intake gate database check failed open: {e!r}")
+    return None
+
+
+def verify_db_persistence():
+    """Fail boot if the configured database directory is not durable."""
+    directory = os.path.dirname(os.path.abspath(DB_PATH)) or "."
+    probe = os.path.join(directory, f".vf_db_probe-{os.getpid()}")
+    try:
+        with open(probe, "wb") as f:
+            f.write(b"1")
+            f.flush()
+            os.fsync(f.fileno())
+        os.unlink(probe)
+    except Exception as e:
+        sys.stderr.write(f"FATAL: database path {DB_PATH!r} is not writable "
+                         f"for persistence probe: {e!r}\n")
+        raise SystemExit(1)
+    if os.environ.get("VF_ALLOW_UNMOUNTED_DB") != "1":
+        try:
+            durable = (os.path.ismount(directory) or
+                       os.stat(directory).st_dev != os.stat("/").st_dev)
+        except Exception:
+            durable = False
+        if not durable:
+            sys.stderr.write(f"FATAL: database path {DB_PATH!r} is not on a "
+                             "separate mount; set VF_ALLOW_UNMOUNTED_DB=1 "
+                             "only for an intentional non-volume deployment\n")
+            raise SystemExit(1)
 
 
 def log_event(order_id, event, detail=""):
@@ -2877,6 +2940,115 @@ class Handler(BaseHTTPRequestHandler):
             f"ambiguous={ambiguous}")
         self._send_json(200, {"ok": True, "matched": False})
 
+    def _stripe_process_referenced(self, event, session, claim, state,
+                                   amount, currency, pi, sub_id, ref):
+        """Settle a syntactically valid client_reference_id without email.
+
+        A valid reference is an identity assertion, even when it is wrong:
+        it must never silently fall through to the old email heuristic.
+        """
+        eid = event.get("id") or ""
+        plink = session.get("payment_link")
+        tier = None
+        if currency == "usd":
+            if plink:
+                candidate = PLINK_TO_TIER.get(plink)
+                if candidate and TIER_PRICES[candidate] * 100 == amount:
+                    tier = candidate
+            else:
+                tier = AMOUNT_TO_TIER.get(amount)
+        conn = db_connect()
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute("SELECT * FROM orders WHERE id=?", (int(ref),)).fetchone()
+        finally:
+            conn.close()
+        order = dict(row) if row is not None else None
+        problem = None
+        if order is None:
+            problem = "order_missing"
+        elif tier != order["tier"]:
+            problem = "tier_mismatch"
+        elif amount != TIER_PRICES[order["tier"]] * 100:
+            problem = "amount_mismatch"
+        elif currency != "usd":
+            problem = "currency_mismatch"
+        if problem:
+            _fire_unmatched_alert(
+                eid, f"ShipAudit Lab: Stripe payment NOT matched — "
+                f"client_reference_id={ref} {problem} event={eid}.",
+                f"event={eid} client_reference_id={ref} {problem}")
+            self._send_json(200, {"ok": True, "matched": False})
+            return
+        # A settled referenced order is never an excuse to bind another
+        # same-email NEW order.  Same payment is quiet; a second payment is
+        # surfaced for manual settlement.
+        if order["status"] != "NEW":
+            if (pi and order.get("paid_pi") == pi) or \
+                    (sub_id and order.get("paid_sub") == sub_id):
+                log_event(order["id"], "STRIPE_DUP_EVENT",
+                          f"event={eid} referenced duplicate")
+                self._send_json(200, {"ok": True, "duplicate": True})
+                return
+            _fire_unmatched_alert(
+                eid, f"ShipAudit Lab: Stripe payment NOT matched — "
+                f"client_reference_id={ref} already_paid event={eid}.",
+                f"event={eid} client_reference_id={ref} already_paid")
+            self._send_json(200, {"ok": True, "matched": False})
+            return
+        if not pi and not (sub_id and session.get("mode") == "subscription"
+                           and tier == "Monitoring"):
+            _fire_unmatched_alert(
+                eid, f"ShipAudit Lab: Stripe payment NOT matched — "
+                f"client_reference_id={ref} no-payment-intent event={eid}.",
+                f"event={eid} client_reference_id={ref} no-payment-intent")
+            self._send_json(200, {"ok": True, "matched": False})
+            return
+        # Subscription events intentionally remain unlinked: the recovery
+        # sweep keys one-time proof on paid_pi, while Monitoring's proof is
+        # paid_sub.  One-time events retain the normal link-before-transition
+        # crash recovery invariant.
+        if not (sub_id and tier == "Monitoring" and
+                session.get("mode") == "subscription"):
+            with _db_lock:
+                conn = db_connect()
+                try:
+                    cur = conn.execute("UPDATE stripe_events SET order_id=? "
+                                       "WHERE event_id=? AND claim=?",
+                                       (order["id"], eid, claim))
+                    conn.commit()
+                finally:
+                    conn.close()
+            if cur.rowcount == 0:
+                raise RuntimeError("stripe event claim lost before referenced link")
+        won = transition_order_status(order, "PAID", paid_event_id=eid,
+                                      paid_pi=pi,
+                                      paid_sub=sub_id if tier == "Monitoring" else None)
+        if not won:
+            # The identity target changed concurrently.  Do not re-run an
+            # email search; its recorded winner decides duplicate vs alert.
+            conn = db_connect()
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute("SELECT * FROM orders WHERE id=?", (order["id"],)).fetchone()
+            finally:
+                conn.close()
+            order = dict(row) if row else order
+            if (pi and order.get("paid_pi") == pi) or (sub_id and order.get("paid_sub") == sub_id):
+                self._send_json(200, {"ok": True, "duplicate": True})
+                return
+            _fire_unmatched_alert(eid,
+                f"ShipAudit Lab: Stripe payment NOT matched — client_reference_id={ref} already_paid event={eid}.",
+                f"event={eid} client_reference_id={ref} already_paid")
+            self._send_json(200, {"ok": True, "matched": False})
+            return
+        log_event(order["id"], "STRIPE_PAID",
+                  f"event={eid} amount={amount} tier={tier} referenced={ref}")
+        if not _ensure_paid_receipt(order, amount):
+            raise RuntimeError("receipt send failed")
+        ensure_paid_side_effects(order)
+        self._send_json(200, {"ok": True, "order_id": order["id"]})
+
     def _stripe_process(self, event, session):
         # One delivery at a time: candidate selection, event linking
         # and the transition must be atomic as a unit — two
@@ -3005,6 +3177,12 @@ class Handler(BaseHTTPRequestHandler):
         # update as paid_event_id. Every other no-pi session keeps
         # the standing unmatched behaviour below, byte-identically.
         sub_id = session.get("subscription")
+        reference = session.get("client_reference_id")
+        if isinstance(reference, str) and reference.isdigit() and len(reference) <= 12:
+            self._stripe_process_referenced(event, session, claim, state,
+                                            amount, currency, pi, sub_id,
+                                            reference)
+            return
         if not pi and sub_id and \
                 session.get("mode") == "subscription":
             _sub_plink = session.get("payment_link")
@@ -3601,6 +3779,31 @@ class Handler(BaseHTTPRequestHandler):
         amount = TIER_PRICES.get(clean["tier"], 0)
         amount_label = (f"${amount}/mo" if clean["tier"] == "Monitoring"
                         else f"${amount}")
+        if amount > 0:
+            paused = intake_gate_closed_reason()
+            if paused:
+                should_alert = True
+                try:
+                    conn = db_connect()
+                    try:
+                        recent = (datetime.datetime.now(datetime.timezone.utc) -
+                                  datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        should_alert = conn.execute(
+                            "SELECT 1 FROM events WHERE event=? AND created_at>? LIMIT 1",
+                            ("INTAKE_PAUSED", recent)).fetchone() is None
+                    finally:
+                        conn.close()
+                except Exception as e:
+                    log(f"intake pause alert throttle failed: {e!r}")
+                log_event(None, "INTAKE_PAUSED", paused)
+                if should_alert:
+                    send_resend(ALERT_EMAIL, "ShipAudit Lab intake paused",
+                                f"Paid brief intake is paused: {paused}")
+                self._send_json(503, {"ok": False, "error":
+                    "Payments are temporarily paused while our delivery system catches up. "
+                    "Please try again in a little while — or email us and we will take "
+                    "your brief by hand."})
+                return
         with _db_lock:
             conn = db_connect()
             # Audit fix wave (2026-11-27, AUD-B): persist the
@@ -3647,6 +3850,8 @@ class Handler(BaseHTTPRequestHandler):
 
         pay_url = STRIPE_LINKS.get(clean["tier"])
         if pay_url:
+            pay_url += "?prefilled_email=" + urllib.parse.quote(clean["email"]) + \
+                       "&client_reference_id=" + str(order_id)
             pay_step_text = (
                 f"1. Pay whenever you are ready, here: {pay_url}\n"
                 "   We have not charged you anything — no charge "
@@ -3764,7 +3969,8 @@ class Handler(BaseHTTPRequestHandler):
             conn.commit()
             conn.close()
         self._send_json(200, {"ok": True, "id": order_id,
-                              "confirmation": "sent" if confirm_ok else "failed"})
+                              "confirmation": "sent" if confirm_ok else "failed",
+                              "pay_url": pay_url})
 
     # -- /api/scan ------------------------------------------------------------------
     def _api_scan(self):
@@ -6634,6 +6840,7 @@ def _monitor_loop():
 
 
 def main():
+    verify_db_persistence()
     # Warm the DB so a bad path fails loudly at boot, not on first order.
     conn = db_connect()
     conn.close()

@@ -376,9 +376,22 @@ def config_from_env():
         "inbox_dir": _env("EXPORTER_INBOX_DIR", "/data/inbox"),
         "ledger_path": _env("EXPORTER_LEDGER_PATH",
                             "/data/exporter-ledger.json"),
+        "heartbeat_path": _env("EXPORTER_HEARTBEAT_PATH",
+                                "/data/exporter.heartbeat"),
         "poll_sec": sanitize_poll_sec(_env("EXPORTER_POLL_SEC",
                                            "15")),
     }
+
+
+def write_heartbeat(path):
+    """Atomically publish a successful exporter pass; callers fail soft."""
+    parent = os.path.dirname(os.path.abspath(path))
+    tmp = os.path.join(parent, f".{os.path.basename(path)}.tmp-{os.getpid()}")
+    with open(tmp, "w") as f:
+        f.write(str(int(time.time())))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
 
 
 # ---------------------------------------------------------------- ledger
@@ -649,6 +662,11 @@ def run_loop(cfg, stop_event=None):
                                     cfg["ledger_path"])
                 if stats["exported"] or stats["errors"]:
                     _safe_log(f"pass: {stats}")
+                try:
+                    write_heartbeat(cfg.get("heartbeat_path",
+                                            "/data/exporter.heartbeat"))
+                except Exception as e:
+                    _safe_log(f"heartbeat write failed ({_describe(e)})")
                 failures = 0
                 wait = poll_sec
             except Exception as e:

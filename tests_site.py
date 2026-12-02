@@ -14,6 +14,9 @@ import time
 
 os.environ["VF_DB_PATH"] = "/tmp/vf-catalog.db"
 os.environ["STRIPE_WEBHOOK_SECRET"] = "whsec_catalog"
+os.environ["VF_EXPORTER_HEARTBEAT"] = "/tmp/vf-catalog-heartbeat"
+with open(os.environ["VF_EXPORTER_HEARTBEAT"], "w") as _catalog_hb:
+    _catalog_hb.write(str(int(time.time())))
 if os.path.exists("/tmp/vf-catalog.db"):
     os.unlink("/tmp/vf-catalog.db")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -8036,6 +8039,67 @@ check("FORM-P4 authorization-missing = server consent refusal; "
       and "/consent/i.test" in _appjs
       and "urlInput.value.trim()" in _appjs
       and "'https://' + rawUrl" in _appjs)
+
+# REVIEW-FIX pins (2026-12-02): per-order Stripe identity, the
+# delivery-health intake gate, and fail-loud database persistence.
+def _ref_session(amount, email, ref, pi):
+    x = sess(amount, email, pi=pi)
+    x["client_reference_id"] = ref
+    return x
+
+_p1a = mk_order("payref-same@example.com", "Deep Scan", 29)
+_p1b = mk_order("payref-same@example.com", "Deep Scan", 29)
+stripe_call(evt("evt_payref_p1"), _ref_session(2900, "payref-same@example.com", str(_p1b), "pi_payref_p1"))
+check("PAYREF-P1 referenced second same-email order binds only second",
+      order_status(_p1a) == "NEW" and order_status(_p1b) == "PAID")
+_p2 = mk_order("payref-owner@example.com", "Deep Scan", 29)
+stripe_call(evt("evt_payref_p2"), _ref_session(2900, "payer-other@example.com", str(_p2), "pi_payref_p2"))
+check("PAYREF-P2 referenced order ignores payer email", order_status(_p2) == "PAID")
+_p3 = mk_order("payref-wrong@example.com", "Deep Scan", 29)
+stripe_call(evt("evt_payref_p3"), _ref_session(2999, "payref-wrong@example.com", str(_p3), "pi_payref_p3"))
+check("PAYREF-P3 wrong referenced amount is unmatched", order_status(_p3) == "NEW")
+_p4other = mk_order("payref-dup@example.com", "Deep Scan", 29)
+stripe_call(evt("evt_payref_p4a"), _ref_session(2900, "payref-dup@example.com", str(_p4other), "pi_payref_p4a"))
+_p4new = mk_order("payref-dup@example.com", "Deep Scan", 29)
+stripe_call(evt("evt_payref_p4b"), _ref_session(2900, "payref-dup@example.com", str(_p4other), "pi_payref_p4b"))
+check("PAYREF-P4 second payment on paid reference cannot bind peer", order_status(_p4new) == "NEW")
+_p5 = mk_order("payref-garbage@example.com", "Deep Scan", 29)
+for _n, _r in enumerate(("abc", "", "9" * 20)):
+    stripe_call(evt(f"evt_payref_p5_{_n}"), _ref_session(2900, "payref-garbage@example.com", _r, f"pi_payref_p5_{_n}"))
+check("PAYREF-P5 garbage references retain legacy safe settlement", order_status(_p5) == "PAID")
+check("PAYREF-P6 brief URLs carry the order reference in server and UI paths",
+      "client_reference_id=" in open(os.path.join(_here, "server.py")).read()
+      and "data.pay_url ||" in _appjs)
+
+_gate_hb = os.environ["VF_EXPORTER_HEARTBEAT"]
+with open(_gate_hb, "w") as _f: _f.write(str(int(time.time())))
+check("GATE-P1 fresh heartbeat opens paid intake", S.intake_gate_closed_reason() is None)
+with open(_gate_hb, "w") as _f: _f.write("0")
+check("GATE-P2 stale heartbeat closes and reports reason", S.intake_gate_closed_reason() == "exporter_heartbeat_stale")
+os.unlink(_gate_hb)
+check("GATE-P3 missing heartbeat closes", S.intake_gate_closed_reason() == "exporter_heartbeat_stale")
+with open(_gate_hb, "w") as _f: _f.write(str(int(time.time())))
+_gc = S.db_connect(); _gc.execute("INSERT INTO fulfilment_requests(order_id,kind,payload,status,created_at) VALUES(?,?,?,?,?)", (999999, "deep_scan", "{}", "queued", "2000-01-01T00:00:00Z")); _gc.commit(); _gc.close()
+check("GATE-P4 stuck fulfilment queue closes", S.intake_gate_closed_reason() == "fulfilment_queue_stuck")
+check("GATE-P5 free tier remains outside paid gate", S.TIER_PRICES["Free scan"] == 0)
+
+import tempfile as _tmpDBP
+_dbp_dir = _tmpDBP.mkdtemp(prefix="dbp-")
+_old_dbp, _old_allow = S.DB_PATH, os.environ.get("VF_ALLOW_UNMOUNTED_DB")
+os.environ["VF_ALLOW_UNMOUNTED_DB"] = "1"; S.DB_PATH = os.path.join(_dbp_dir, "ok.db")
+try: S.verify_db_persistence(); _dbp1 = True
+except SystemExit: _dbp1 = False
+_block = os.path.join(_dbp_dir, "block"); open(_block, "w").close(); S.DB_PATH = os.path.join(_block, "no.db")
+try: S.verify_db_persistence(); _dbp2 = False
+except SystemExit: _dbp2 = True
+try: S.db_connect(); _dbp3 = False
+except OSError: _dbp3 = True
+S.DB_PATH = _old_dbp
+if _old_allow is None: os.environ.pop("VF_ALLOW_UNMOUNTED_DB", None)
+else: os.environ["VF_ALLOW_UNMOUNTED_DB"] = _old_allow
+check("DBP-P1 persistence probe accepts writable override temp directory", _dbp1)
+check("DBP-P2 persistence probe rejects regular-file parent", _dbp2)
+check("DBP-P3 db_connect no longer falls back from broken parent", _dbp3)
 
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} catalog checks pass")
