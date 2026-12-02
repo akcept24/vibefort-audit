@@ -8101,6 +8101,117 @@ check("DBP-P1 persistence probe accepts writable override temp directory", _dbp1
 check("DBP-P2 persistence probe rejects regular-file parent", _dbp2)
 check("DBP-P3 db_connect no longer falls back from broken parent", _dbp3)
 
+# REVIEW-FIX delta pins (2026-12-02): referenced duplicate recovery,
+# atomic intake-pause alert claiming, and handler-level payment contracts.
+# These append to the original REVIEW-FIX catalog; PAYREF-P6 and GATE-P5
+# remain the source checks above.
+_p7 = mk_order("payref-recover-deep@example.com", "Deep Scan", 29)
+_c = S.db_connect()
+_c.execute("UPDATE orders SET status='PAID', paid_pi=? WHERE id=?",
+           ("pi_payref_p7", _p7))
+_c.commit()
+_c.close()
+stripe_call(evt("evt_payref_p7"),
+            _ref_session(2900, "payref-recover-deep@example.com",
+                         str(_p7), "pi_payref_p7"))
+check("PAYREF-P7 referenced Deep Scan duplicate recovers pending side effects",
+      count("fulfilment_requests", "order_id=?", (_p7,)) == 1
+      and count("orders", "id=? AND paid_pi='pi_payref_p7'", (_p7,)) == 1)
+
+_p8 = mk_order("payref-recover-monitor@example.com", "Monitoring", 79)
+_c = S.db_connect()
+_c.execute("UPDATE orders SET status='PAID', paid_sub=? WHERE id=?",
+           ("sub_payref_p8", _p8))
+_c.commit()
+_c.close()
+_p8_session = sub_sess("payref-recover-monitor@example.com",
+                       sub="sub_payref_p8")
+_p8_session["client_reference_id"] = str(_p8)
+stripe_call(evt("evt_payref_p8"), _p8_session)
+check("PAYREF-P8 referenced Monitoring duplicate recovers pending side effects",
+      count("monitors", "order_id=? AND active=1", (_p8,)) == 1
+      and count("orders", "id=? AND paid_sub='sub_payref_p8'", (_p8,)) == 1)
+
+
+class _BriefSelf:
+    """Minimal handler seam for real /api/brief policy execution."""
+    def __init__(self, data, ip):
+        self.data, self.ip, self.replies = data, ip, []
+
+    def _client_ip(self):
+        return self.ip
+
+    def _read_json(self, _limit):
+        return self.data
+
+    def _send_json(self, code, payload):
+        self.replies.append((code, payload))
+
+
+def _brief_call(data, ip):
+    _brief = _BriefSelf(data, ip)
+    S.Handler._api_brief(_brief)
+    return _brief.replies[-1]
+
+
+def _brief_data(email, tier="Deep Scan"):
+    return {"name": "Delta Catalog", "email": email,
+            "url": "https://example.com", "tier": tier,
+            "notes": "", "authorized": True}
+
+
+# Keep the following handler pins focused on the stale-heartbeat gate, rather
+# than GATE-P4's deliberately stuck queue fixture.
+_c = S.db_connect()
+_c.execute("DELETE FROM fulfilment_requests WHERE order_id=999999")
+_c.commit()
+_c.close()
+with open(_gate_hb, "w") as _f:
+    _f.write(str(int(time.time())))
+_brief_mail = []
+_prior_brief_resend = S.send_resend
+
+
+def _capture_brief_mail(to, subject, text, html=None):
+    _brief_mail.append((to, subject, text, html))
+    return True, "captured"
+
+
+S.send_resend = _capture_brief_mail
+_p9_response = _brief_call(_brief_data("payref-p9@example.com"),
+                           "198.51.100.9")
+_c = db()
+_p9_order = _c.execute("SELECT id FROM orders WHERE email=? ORDER BY id DESC",
+                       ("payref-p9@example.com",)).fetchone()[0]
+_c.close()
+_p9_url = _p9_response[1].get("pay_url", "")
+_p9_confirmation = [m for m in _brief_mail
+                    if m[0] == "payref-p9@example.com"]
+check("PAYREF-P9 paid brief response and confirmation carry exact referenced URL",
+      _p9_response[0] == 200
+      and f"client_reference_id={_p9_order}" in _p9_url
+      and "prefilled_email=" in _p9_url
+      and len(_p9_confirmation) == 1 and _p9_url in _p9_confirmation[0][2])
+
+with open(_gate_hb, "w") as _f:
+    _f.write("0")
+_brief_mail.clear()
+_g6a = _brief_call(_brief_data("gate-p6a@example.com"), "198.51.100.61")
+_g6b = _brief_call(_brief_data("gate-p6b@example.com"), "198.51.100.62")
+check("GATE-P6 two gated paid briefs send one intake-paused alert",
+      _g6a[0] == 503 and _g6b[0] == 503
+      and len([m for m in _brief_mail
+               if m[1] == "ShipAudit Lab intake paused"]) == 1)
+
+_g7_free = _brief_call(_brief_data("gate-p7-free@example.com", "Free scan"),
+                       "198.51.100.71")
+_g7_paid = _brief_call(_brief_data("gate-p7-paid@example.com"),
+                       "198.51.100.72")
+S.send_resend = _prior_brief_resend
+check("GATE-P7 stale heartbeat permits Free scan but blocks paid brief",
+      _g7_free[0] == 200 and _g7_free[1].get("ok") is True
+      and _g7_paid[0] == 503)
+
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} catalog checks pass")
 if failed:

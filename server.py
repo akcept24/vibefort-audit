@@ -2988,6 +2988,9 @@ class Handler(BaseHTTPRequestHandler):
                     (sub_id and order.get("paid_sub") == sub_id):
                 log_event(order["id"], "STRIPE_DUP_EVENT",
                           f"event={eid} referenced duplicate")
+                if not _ensure_paid_receipt(order, amount):
+                    raise RuntimeError("receipt send failed")
+                ensure_paid_side_effects(order)
                 self._send_json(200, {"ok": True, "duplicate": True})
                 return
             _fire_unmatched_alert(
@@ -3035,6 +3038,9 @@ class Handler(BaseHTTPRequestHandler):
                 conn.close()
             order = dict(row) if row else order
             if (pi and order.get("paid_pi") == pi) or (sub_id and order.get("paid_sub") == sub_id):
+                if not _ensure_paid_receipt(order, amount):
+                    raise RuntimeError("receipt send failed")
+                ensure_paid_side_effects(order)
                 self._send_json(200, {"ok": True, "duplicate": True})
                 return
             _fire_unmatched_alert(eid,
@@ -3782,20 +3788,25 @@ class Handler(BaseHTTPRequestHandler):
         if amount > 0:
             paused = intake_gate_closed_reason()
             if paused:
-                should_alert = True
+                should_alert = False
                 try:
-                    conn = db_connect()
-                    try:
-                        recent = (datetime.datetime.now(datetime.timezone.utc) -
-                                  datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-                        should_alert = conn.execute(
-                            "SELECT 1 FROM events WHERE event=? AND created_at>? LIMIT 1",
-                            ("INTAKE_PAUSED", recent)).fetchone() is None
-                    finally:
-                        conn.close()
+                    # Claim the alert slot atomically.  _db_lock is an RLock,
+                    # so log_event safely re-enters it for the durable insert.
+                    with _db_lock:
+                        conn = db_connect()
+                        try:
+                            recent = (datetime.datetime.now(datetime.timezone.utc) -
+                                      datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                            no_recent_pause = conn.execute(
+                                "SELECT 1 FROM events WHERE event=? AND created_at>? LIMIT 1",
+                                ("INTAKE_PAUSED", recent)).fetchone() is None
+                        finally:
+                            conn.close()
+                        if no_recent_pause:
+                            should_alert = log_event(None, "INTAKE_PAUSED",
+                                                     paused)
                 except Exception as e:
                     log(f"intake pause alert throttle failed: {e!r}")
-                log_event(None, "INTAKE_PAUSED", paused)
                 if should_alert:
                     send_resend(ALERT_EMAIL, "ShipAudit Lab intake paused",
                                 f"Paid brief intake is paused: {paused}")

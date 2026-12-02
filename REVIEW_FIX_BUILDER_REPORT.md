@@ -11,7 +11,25 @@
 
 Verification:
 
-- `python3 -m unittest tests_exporter` — catalog executes on import; 37/37
-  exporter checks passed.
-- `python3 -m unittest tests_site` — 219 site catalog checks (205 baseline +
-  14 REVIEW-FIX pins).
+- site: `python3 -m unittest tests_site` executes the catalog on import; the
+  verdict is its printed `224/224 catalog checks pass` line. Unittest exits 5
+  because this module defines no TestCase classes; that is pre-existing harness
+  behavior.
+- exporter: `python3 tests_exporter.py` is the executable catalog command
+  (`tests_exporter.py` is `__main__`-guarded; unittest runs nothing). Verdict:
+  `37/37 exporter checks pass`, exit 0.
+
+## Delta — 2026-12-02 REVIEW-FIX wave 2
+
+- F1: referenced Stripe duplicate acknowledgements now recover the paid
+  receipt and side effects before acknowledgement in
+  `server.py:_stripe_process_referenced` (lines 2986-2995 and 3030-3045).
+  Pins: PAYREF-P7..P8.
+- F2: the intake-paused alert's recent-event check and durable slot claim are
+  serialized by `_db_lock` in `server.py:Handler._api_brief` (lines 3788-3812),
+  so only the successful claimer sends the HQ alert. Pin: GATE-P6.
+- F3: a handler-level paid-brief URL/confirmation contract and mixed-tier
+  stale-heartbeat contract are covered in `tests_site.py` (PAYREF-P9 and
+  GATE-P7).
+- Post-delta totals: site 224/224 catalog checks; exporter 37/37 exporter
+  checks.
