@@ -293,15 +293,15 @@ def intake_gate_closed_reason():
     """Return the delivery-health reason, or None when paid intake is safe.
 
     The heartbeat is deliberately checked before the database: an absent
-    sidecar is itself a closed signal.  Database trouble must not turn this
-    health check into a site outage, so that part is logged and fails open.
+    sidecar is itself a closed signal. Database trouble also blocks new
+    paid intake; free paths remain outside this check.
     """
     heartbeat = os.environ.get("VF_EXPORTER_HEARTBEAT",
                                "/data/exporter.heartbeat")
     try:
         with open(heartbeat) as f:
             beat = int(f.read().strip())
-        if time.time() - beat > 300:
+        if not 0 <= time.time() - beat <= 300:
             return "exporter_heartbeat_stale"
     except Exception:
         return "exporter_heartbeat_stale"
@@ -327,7 +327,8 @@ def intake_gate_closed_reason():
         finally:
             conn.close()
     except Exception as e:
-        log(f"intake gate database check failed open: {e!r}")
+        log(f"paid intake database health check unavailable: {type(e).__name__}")
+        return "database_health_unavailable"
     return None
 
 
