@@ -64,3 +64,19 @@ Verification:
   builder's own sandbox could not bind loopback for the site suite and
   its Codex quota ended mid-run — code, pins and this section were
   complete in the tree and verified as-is.)
+
+## TIERDOWN — 2026-12-04 owner order
+
+- Retired Quick Audit, Full Audit, and Deep Audit from the storefront pricing,
+  brief tier selector, OfferCatalog, checkout maps, and corresponding FAQ
+  answers. Deep Scan and Monitoring remain for sale.
+- Kept `TIER_PRICES`, `PLINK_TO_TIER`, and `TIERS` intact so historical and
+  late-arriving payments for the retired tiers remain recognizable.
+- Added TIERDOWN-P1..P2 for checkout-map and storefront retirement coverage.
+- Adjusted pre-existing pins: none. Existing references to retired tiers cover
+  legacy backend recognition and fulfillment contracts, not their sale surface.
+- Parent verification note: the builder's TIERDOWN-P1 setup used `re` without
+  importing it (tests_site.py had no module-level `re`), which killed the
+  catalog at import with NameError before any verdict. Parent repaired by
+  adding `import re` to the catalog's import block (no pin logic changed)
+  and re-ran both suites: site 230/230, exporter 39/39.

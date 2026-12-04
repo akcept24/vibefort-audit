@@ -1,7 +1,7 @@
 // Site configuration.
 const BRAND = 'ShipAudit Lab';
 const CONTACT_EMAIL = 'security@shipauditlab.com';
-const CHECKOUT_URLS = { 'Free scan': '#', 'Deep Scan': 'https://buy.stripe.com/8x2aEY3HTbe171xe3hdjO00', 'Quick Audit': 'https://buy.stripe.com/cNi6oI1zLci571xe3hdjO01', 'Full Audit': 'https://buy.stripe.com/8x28wQa6h2HvgC77ETdjO02', 'Deep Audit': 'https://buy.stripe.com/6oU28sa6hbe1fy34sHdjO03', 'Monitoring': 'https://buy.stripe.com/bJeaEYfqB6XL71xgbpdjO04' };
+const CHECKOUT_URLS = { 'Free scan': '#', 'Deep Scan': 'https://buy.stripe.com/8x2aEY3HTbe171xe3hdjO00', 'Monitoring': 'https://buy.stripe.com/bJeaEYfqB6XL71xgbpdjO04' };
 document.querySelectorAll('[data-brand]').forEach(el => el.textContent = BRAND);
 document.querySelectorAll('[data-contact]').forEach(el => { el.textContent = CONTACT_EMAIL; el.href = `mailto:${CONTACT_EMAIL}`; });
 if (!document.title.includes(BRAND)) document.title = document.title + ' — ' + BRAND;

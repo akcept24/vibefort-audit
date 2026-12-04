@@ -52,9 +52,6 @@ ORDER_STATUSES = ["NEW", "PAID", "IN_PROGRESS", "VERIFYING", "DELIVERED",
 # STRIPE_LINKS mirrors CHECKOUT_URLS in app.js — keep the two in sync.
 STRIPE_LINKS = {
     "Deep Scan": "https://buy.stripe.com/8x2aEY3HTbe171xe3hdjO00",
-    "Quick Audit": "https://buy.stripe.com/cNi6oI1zLci571xe3hdjO01",
-    "Full Audit": "https://buy.stripe.com/8x28wQa6h2HvgC77ETdjO02",
-    "Deep Audit": "https://buy.stripe.com/6oU28sa6hbe1fy34sHdjO03",
     "Monitoring": "https://buy.stripe.com/bJeaEYfqB6XL71xgbpdjO04",
 }
 # Webhook signing secret (whsec_...) — set in the app env once the

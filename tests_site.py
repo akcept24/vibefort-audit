@@ -8,6 +8,7 @@ explicit contract-change decision. Run: python3 tests_site.py
 """
 import json
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -8281,6 +8282,25 @@ _c.commit()
 _c.close()
 check("GATE-P11 old queued request for PAID order closes intake",
       _p11_reason == "fulfilment_queue_stuck")
+
+# TIERDOWN-P1: owner order retires Quick/Full/Deep Audit from the sale
+# surface while preserving the two paid offers that remain on sale.
+_tierdown_retired = ("Quick Audit", "Full Audit", "Deep Audit")
+_tierdown_app_checkout = re.search(
+    r"const CHECKOUT_URLS = \{(.*?)\};", _appjs, re.S).group(1)
+check("TIERDOWN-P1 retired tiers absent from checkout maps; Deep Scan and Monitoring remain",
+      all(tier not in S.STRIPE_LINKS and tier not in _tierdown_app_checkout
+          for tier in _tierdown_retired)
+      and all(tier in S.STRIPE_LINKS and tier in _tierdown_app_checkout
+              for tier in ("Deep Scan", "Monitoring")))
+
+# TIERDOWN-P2: no retired-tier pricing CTA or tier-select option remains,
+# while the two paid pricing rows remain available.
+check("TIERDOWN-P2 retired pricing CTAs/options absent; Deep Scan and Monitoring rows remain",
+      all('data-tier="%s"' % tier not in _html
+          and '<option>%s</option>' % tier not in _html
+          for tier in _tierdown_retired)
+      and all('<h3>%s</h3>' % tier in _html for tier in ("Deep Scan", "Monitoring")))
 
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} catalog checks pass")
