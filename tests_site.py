@@ -8295,7 +8295,7 @@ check("TIERDOWN-P2 Quick Audit remains retired; request-first audit rows are pre
       all('data-tier="%s"' % tier not in _html
           and '<option>%s</option>' % tier not in _html
           for tier in _tierdown_retired)
-      and all('<h3>%s</h3>' % tier in _html for tier in ("Full Audit", "Deep Audit", "Monitoring")))
+      and all('<h3>%s</h3>' % tier in _html for tier in ("Verified Code Audit", "Deep Audit", "Monitoring Retainer")))
 
 # STOREFRONT-P1: new intake fields persist unchanged for a scoped Deep Audit.
 _sf_deep = _brief_data("storefront-deep@example.com", "Deep Audit")
