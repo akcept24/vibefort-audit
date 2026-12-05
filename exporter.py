@@ -633,6 +633,16 @@ def export_once(db_path, inbox_dir, ledger_path,
     return stats
 
 
+def invalidate_heartbeat(path):
+    """Withdraw the last healthy marker when an export pass fails."""
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        _safe_log(f"heartbeat invalidation failed ({_describe(e)})")
+
+
 def run_loop(cfg, stop_event=None):
     """Poll forever (or until stop_event is set). No exception
     terminates the loop: pass failures back off via
@@ -683,14 +693,17 @@ def run_loop(cfg, stop_event=None):
                                         cfg["ledger_path"])
                 if stats["exported"] or stats["errors"]:
                     _safe_log(f"pass: {stats}")
+                heartbeat_path = cfg.get("heartbeat_path", "/data/exporter.heartbeat")
+                if stats["errors"]:
+                    raise RuntimeError("one or more rows could not be exported")
                 try:
-                    write_heartbeat(cfg.get("heartbeat_path",
-                                            "/data/exporter.heartbeat"))
+                    write_heartbeat(heartbeat_path)
                 except Exception as e:
                     _safe_log(f"heartbeat write failed ({_describe(e)})")
                 failures = 0
                 wait = poll_sec
             except Exception as e:
+                invalidate_heartbeat(cfg.get("heartbeat_path", "/data/exporter.heartbeat"))
                 failures += 1
                 wait = backoff_delay(poll_sec, failures)
                 _safe_log(f"pass failed ({_describe(e)}); "

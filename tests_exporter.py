@@ -1520,6 +1520,18 @@ def main():
     exporter.export_once = real_export_hb
     check("HB-P2 failing pass writes no heartbeat", not os.path.exists(hb))
 
+    exporter.write_heartbeat(hb)
+    stopper = OnePass()
+    try:
+        exporter.export_once = lambda *a: {"exported": 1, "skipped": 0, "errors": 1}
+        exporter.run_loop({"db_path": db, "inbox_dir": inbox,
+                           "ledger_path": ledger, "heartbeat_path": hb,
+                           "poll_sec": 0.01}, stopper)
+    finally:
+        exporter.export_once = real_export_hb
+    check("HB-P3 partial pass withdraws prior healthy heartbeat",
+          not os.path.exists(hb))
+
     # REVIEW-FIX delta-2 pin: the exporter may not silently select a
     # different DB from the server when both DB env contracts are explicit.
     cfg_p1 = {"db_path": db, "ledger_path": ledger,
