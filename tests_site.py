@@ -8243,8 +8243,8 @@ try:
     _p9_reason = S.intake_gate_closed_reason()
 finally:
     S.DB_PATH = _old_gate_db_path
-check("GATE-P9 gate DB failure fails open after fresh heartbeat",
-      _p9_reason is None)
+check("GATE-P9 gate DB failure closes paid intake after fresh heartbeat",
+      _p9_reason == "database_health_unavailable")
 
 # REVIEW-FIX delta-4 pins: fulfilment request rows remain queued after
 # delivery, so the intake gate reads their order state rather than treating
