@@ -7417,20 +7417,15 @@ check("CRO-P5 /api/events 404 without token; with token counts "
       and _agg.get("by_source", {}).get("scan_started", {})
       .get("ig", 0) >= 1)
 
-# CRO-P6: the shipped landing carries the new hero line, the trust
-# row, and the secondary free-scan CTA inside the report-teaser
-# section, after the sample-report link.
+# CRO-P6: the full-cycle storefront carries the free scan hero, the
+# four-phase sequence, and the pilot evidence section.
 _here = os.path.dirname(os.path.abspath(__file__))
 _html = open(os.path.join(_here, "index.html")).read()
-_t0 = _html.index("report-teaser")
-_teaser = _html[_t0:_html.index("</section>", _t0)]
-check("CRO-P6 index.html: new hero line, trust row, teaser CTA",
-      "Is your customer data exposed?" in _html
-      and "NO SIGNUP" in _html
-      and "NO PASSWORD NEEDED" in _html
-      and "READ-ONLY PUBLIC CHECKS" in _html
-      and 'class="button teaser-cta" href="#scan"' in _teaser
-      and "Run the free scan" in _teaser)
+check("CRO-P6 index.html: free-scan hero, full-cycle sequence, pilot evidence",
+      "Run Surface Scan Free" in _html
+      and "Scan → Audit → Fix → Monitor" in _html
+      and all(value in _html for value in
+              ("153", "37", "5", "46", "2,014", "≈40 min")))
 
 # CRO-P7: app.js wires all eight funnel events.
 _js = open(os.path.join(_here, "app.js")).read()
@@ -7935,7 +7930,7 @@ _thAUD.Thread(target=_SRV_AUD.serve_forever,
 _conn = _hcAUD.HTTPConnection("127.0.0.1", _PORT_AUD, timeout=30)
 _conn.request("POST", "/api/brief", body=json.dumps(
     {"name": "Aud Eight", "email": "audeight@test.dev",
-     "url": "https://example.com", "tier": "Quick Audit",
+     "url": "https://example.com", "tier": "Deep Scan",
      "notes": "", "authorized": True}).encode(),
     headers={"Content-Type": "application/json"})
 _resp = _conn.getresponse()
@@ -8023,10 +8018,10 @@ check("FORM-P2 attestation statement directly above the start button",
 # FORM-P3: the submit path sends consent unconditionally (the button
 # press is the attestation) through the same payload shape as before,
 # and no checkbox lookup remains in app.js.
-check("FORM-P3 app.js submit sends consent:true, payload unchanged, "
+check("FORM-P3 app.js submit sends consent:true with optional email copy, "
       "no consentBox",
       "const consent = true;" in _appjs
-      and "JSON.stringify({ url, consent })" in _appjs
+      and "JSON.stringify({ url, consent, email })" in _appjs
       and "consentBox" not in _appjs)
 
 # FORM-P4: scan_authorization_missing survives with its new meaning —
@@ -8283,24 +8278,72 @@ _c.close()
 check("GATE-P11 old queued request for PAID order closes intake",
       _p11_reason == "fulfilment_queue_stuck")
 
-# TIERDOWN-P1: owner order retires Quick/Full/Deep Audit from the sale
-# surface while preserving the two paid offers that remain on sale.
-_tierdown_retired = ("Quick Audit", "Full Audit", "Deep Audit")
+# STOREFRONT replacement: Full and Deep Audit return as request-first
+# products, never Stripe-bound checkout products. Quick Audit remains retired.
+_tierdown_retired = ("Quick Audit",)
 _tierdown_app_checkout = re.search(
     r"const CHECKOUT_URLS = \{(.*?)\};", _appjs, re.S).group(1)
-check("TIERDOWN-P1 retired tiers absent from checkout maps; Deep Scan and Monitoring remain",
+check("TIERDOWN-P1 request-first audits absent from checkout maps; Deep Scan and Monitoring remain",
       all(tier not in S.STRIPE_LINKS and tier not in _tierdown_app_checkout
-          for tier in _tierdown_retired)
+          for tier in ("Quick Audit", "Full Audit", "Deep Audit"))
       and all(tier in S.STRIPE_LINKS and tier in _tierdown_app_checkout
               for tier in ("Deep Scan", "Monitoring")))
 
 # TIERDOWN-P2: no retired-tier pricing CTA or tier-select option remains,
 # while the two paid pricing rows remain available.
-check("TIERDOWN-P2 retired pricing CTAs/options absent; Deep Scan and Monitoring rows remain",
+check("TIERDOWN-P2 Quick Audit remains retired; request-first audit rows are present",
       all('data-tier="%s"' % tier not in _html
           and '<option>%s</option>' % tier not in _html
           for tier in _tierdown_retired)
-      and all('<h3>%s</h3>' % tier in _html for tier in ("Deep Scan", "Monitoring")))
+      and all('<h3>%s</h3>' % tier in _html for tier in ("Full Audit", "Deep Audit", "Monitoring")))
+
+# STOREFRONT-P1: new intake fields persist unchanged for a scoped Deep Audit.
+_sf_deep = _brief_data("storefront-deep@example.com", "Deep Audit")
+_sf_deep.update({"github_url": "https://github.com/acme/app",
+                 "roe_consent": True, "test_accounts_ready": True,
+                 "fix_pack_interest": True})
+_sf1 = _brief_call(_sf_deep, "198.51.100.181")
+_c = db()
+_sf1row = _c.execute("SELECT * FROM orders WHERE email=?",
+                     ("storefront-deep@example.com",)).fetchone()
+_c.close()
+check("STOREFRONT-P1 Deep Audit stores new intake fields round-trip",
+      _sf1[0] == 200 and _sf1[1].get("pay_url") is None
+      and _sf1row["github_url"] == "https://github.com/acme/app"
+      and _sf1row["test_accounts_ready"] == 1 and _sf1row["roe_consent"] == 1
+      and _sf1row["fix_pack_interest"] == 1)
+
+# STOREFRONT-P2: code-audit briefs fail closed without both required inputs.
+_sf_missing_repo = _brief_data("storefront-repo@example.com", "Full Audit")
+_sf_missing_roe = _brief_data("storefront-roe@example.com", "Deep Audit")
+_sf_missing_roe.update({"github_url": "https://github.com/acme/app",
+                        "test_accounts_ready": True})
+_sf2a = _brief_call(_sf_missing_repo, "198.51.100.182")
+_sf2b = _brief_call(_sf_missing_roe, "198.51.100.183")
+check("STOREFRONT-P2 Full/Deep validation rejects missing github_url or roe_consent",
+      _sf2a[0] == 400 and "github_url" in _sf2a[1].get("errors", {})
+      and _sf2b[0] == 400 and "roe_consent" in _sf2b[1].get("errors", {}))
+
+# STOREFRONT-P3: request-first Full Audit never has a payment URL.
+_sf_full = _brief_data("storefront-full@example.com", "Full Audit")
+_sf_full.update({"github_url": "https://github.com/acme/app", "roe_consent": True})
+_sf3 = _brief_call(_sf_full, "198.51.100.184")
+check("STOREFRONT-P3 request-tier brief returns pay_url null",
+      _sf3[0] == 200 and _sf3[1].get("pay_url") is None)
+
+# STOREFRONT-P4: an incoming amount cannot bind or pay a request-only tier.
+_sf4oid = mk_order("storefront-webhook@example.com", "Full Audit", 0)
+_sf4 = stripe_call(evt("evt_storefront_request"),
+                   sess(49900, "storefront-webhook@example.com", pi="pi_sf4"))
+check("STOREFRONT-P4 webhook cannot bind a request-only tier",
+      _sf4[1].get("matched") is False and order_status(_sf4oid) == "NEW")
+
+# STOREFRONT-P5: legacy scan brief clients remain valid with omitted fields.
+_sf5 = _brief_call(_brief_data("storefront-old@example.com", "Deep Scan"),
+                   "198.51.100.185")
+check("STOREFRONT-P5 old Deep Scan brief remains unchanged",
+      _sf5[0] == 200 and _sf5[1].get("pay_url")
+      and _sf5[1]["pay_url"].startswith(S.STRIPE_LINKS["Deep Scan"]))
 
 failed = [n for n, ok in PASS if not ok]
 print(f"\n{len(PASS) - len(failed)}/{len(PASS)} catalog checks pass")

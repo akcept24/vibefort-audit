@@ -44,8 +44,11 @@ MAIL_FROM = os.environ.get("MAIL_FROM", "ShipAudit Lab <audit@probcapital.com>")
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "-1004396317271")
 ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
-TIER_PRICES = {"Free scan": 0, "Deep Scan": 29, "Quick Audit": 299,
-               "Full Audit": 899, "Deep Audit": 2999, "Monitoring": 79}
+# Only self-serve products belong in payment maps.  Full Audit and Deep
+# Audit are request-first engagements: a scope-confirmed payment link is
+# sent later, never inferred from an incoming Stripe event.
+TIER_PRICES = {"Free scan": 0, "Deep Scan": 29, "Monitoring": 79}
+REQUEST_TIERS = {"Full Audit", "Deep Audit"}
 ORDER_STATUSES = ["NEW", "PAID", "IN_PROGRESS", "VERIFYING", "DELIVERED",
                   "RETEST"]
 # Stripe (live links created 2026-11-09 in acct_1UXEPmL0Rfi91QqA).
@@ -67,9 +70,6 @@ AMOUNT_TO_TIER = {price * 100: tier for tier, price in TIER_PRICES.items()
 # these and its amount must equal that tier's price.
 PLINK_TO_TIER = {
     "plink_1Ua3hOL0Rfi91QqAUpx9XrMR": "Deep Scan",
-    "plink_1Ua3iSL0Rfi91QqAuV4K6rV0": "Quick Audit",
-    "plink_1Ua3jmL0Rfi91QqAGDN8Obgp": "Full Audit",
-    "plink_1Ua3kgL0Rfi91QqADQWiQvPB": "Deep Audit",
     "plink_1Ua3lqL0Rfi91QqAZhEsUcOQ": "Monitoring",
 }
 
@@ -113,7 +113,7 @@ STATIC_FILES = {
     "/sitemap.xml": ("sitemap.xml", "application/xml"),
 }
 
-TIERS = ["Free scan", "Deep Scan", "Quick Audit", "Full Audit", "Deep Audit", "Monitoring"]
+TIERS = ["Free scan", "Deep Scan", "Full Audit", "Deep Audit", "Monitoring"]
 EMAIL_RX = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
 
 # ---------------------------------------------------------------------------
@@ -151,7 +151,11 @@ def db_connect():
                      ("paid_event_id", "TEXT"),
                      ("paid_pi", "TEXT"),
                      ("paid_sub", "TEXT"),
-                     ("authorized_at", "TEXT")):
+                     ("authorized_at", "TEXT"),
+                     ("github_url", "TEXT DEFAULT ''"),
+                     ("test_accounts_ready", "INTEGER NOT NULL DEFAULT 0"),
+                     ("roe_consent", "INTEGER NOT NULL DEFAULT 0"),
+                     ("fix_pack_interest", "INTEGER NOT NULL DEFAULT 0")):
         if col not in cols:
             conn.execute(f"ALTER TABLE orders ADD COLUMN {col} {ddl}")
     conn.execute("""CREATE TABLE IF NOT EXISTS events(
@@ -1501,6 +1505,10 @@ def validate_brief(data):
     url = _s(data.get("url"))
     tier = _s(data.get("tier"))
     notes = _s(data.get("notes"))
+    github_url = _s(data.get("github_url"))
+    test_accounts_ready = data.get("test_accounts_ready") is True
+    roe_consent = data.get("roe_consent") is True
+    fix_pack_interest = data.get("fix_pack_interest") is True
     # Money-path wave (2026-11-17): a Deep Scan ordered straight from
     # the scan-result panel never asks for a name — the mini-form
     # carries email + authorization only. For exactly that path
@@ -1520,13 +1528,24 @@ def validate_brief(data):
         errors["url"] = "Enter a valid app URL starting with http:// or https://."
     if tier not in TIERS:
         errors["tier"] = "Select an audit tier."
+    if tier in REQUEST_TIERS and not github_url:
+        errors["github_url"] = "A GitHub repository URL is required for this audit."
+    elif github_url and (not valid_url(github_url) or len(github_url) > 2000):
+        errors["github_url"] = "Enter a valid GitHub repository URL starting with http:// or https://."
+    if tier in REQUEST_TIERS and not roe_consent:
+        errors["roe_consent"] = "Please accept the Rules of Engagement summary."
+    if tier == "Deep Audit" and not test_accounts_ready:
+        errors["test_accounts_ready"] = "Confirm that two test accounts can be provided for Deep Audit."
     if len(notes) > 2000:
         errors["notes"] = "Notes are too long."
     if data.get("authorized") is not True:
         errors["authorized"] = ("Please confirm you own this application or "
                                 "have written authorization to test it.")
     clean = {"name": name, "email": email, "url": url,
-             "tier": tier, "notes": notes}
+             "tier": tier, "notes": notes, "github_url": github_url,
+             "test_accounts_ready": test_accounts_ready,
+             "roe_consent": roe_consent,
+             "fix_pack_interest": fix_pack_interest}
     return clean, errors
 
 
@@ -3783,8 +3802,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "errors": errors})
             return
         amount = TIER_PRICES.get(clean["tier"], 0)
-        amount_label = (f"${amount}/mo" if clean["tier"] == "Monitoring"
-                        else f"${amount}")
+        amount_label = ("request-first" if clean["tier"] in REQUEST_TIERS
+                        else (f"${amount}/mo" if clean["tier"] == "Monitoring"
+                              else f"${amount}"))
         if amount > 0:
             paused = intake_gate_closed_reason()
             if paused:
@@ -3824,10 +3844,13 @@ class Handler(BaseHTTPRequestHandler):
             _created = utcnow()
             cur = conn.execute(
                 "INSERT INTO orders(created_at,name,email,url,tier,notes,"
-                "amount,status,authorized_at) "
-                "VALUES(?,?,?,?,?,?,?,'NEW',?)",
+                "amount,status,authorized_at,github_url,test_accounts_ready,"
+                "roe_consent,fix_pack_interest) "
+                "VALUES(?,?,?,?,?,?,?,'NEW',?,?,?,?,?)",
                 (_created, clean["name"], clean["email"], clean["url"],
-                 clean["tier"], clean["notes"], amount, _created))
+                 clean["tier"], clean["notes"], amount, _created,
+                 clean["github_url"], int(clean["test_accounts_ready"]),
+                 int(clean["roe_consent"]), int(clean["fix_pack_interest"])))
             order_id = cur.lastrowid
             conn.commit()
             conn.close()
@@ -3859,7 +3882,8 @@ class Handler(BaseHTTPRequestHandler):
         log_event(order_id, "ALERT_EMAIL_SENT" if alert_ok
                   else "ALERT_EMAIL_FAILED", alert_detail)
 
-        pay_url = STRIPE_LINKS.get(clean["tier"])
+        # Request-first tiers deliberately have no checkout URL in this wave.
+        pay_url = None if clean["tier"] in REQUEST_TIERS else STRIPE_LINKS.get(clean["tier"])
         if pay_url:
             pay_url += "?prefilled_email=" + urllib.parse.quote(clean["email"]) + \
                        "&client_reference_id=" + str(order_id)
@@ -3867,6 +3891,9 @@ class Handler(BaseHTTPRequestHandler):
                 f"1. Pay whenever you are ready, here: {pay_url}\n"
                 "   We have not charged you anything — no charge "
                 "happens until you complete that payment.\n")
+        elif clean["tier"] in REQUEST_TIERS:
+            pay_step_text = ("1. We will confirm scope and email a payment link "
+                             "before work begins.\n")
         else:
             pay_step_text = "1. No payment is needed for a free scan.\n"
         confirm_text = (
@@ -3897,7 +3924,9 @@ class Handler(BaseHTTPRequestHandler):
                     ("Service", f"{clean['tier']} ({amount_label})"),
                     ("Target", clean["url"]),
                     ("Status", "Received — ready for payment"
-                     if pay_url else "Received"),
+                     if pay_url else ("Received — scope confirmation pending"
+                                      if clean["tier"] in REQUEST_TIERS
+                                      else "Received")),
                 ])
                 + email_template.list_heading("What happens next")
                 + email_template.steps([
@@ -3905,8 +3934,10 @@ class Handler(BaseHTTPRequestHandler):
                      "Use the secure Stripe link below. We have not "
                      "charged you anything — no charge happens until "
                      "you complete that payment."
-                     if pay_url else
-                     "No payment is needed for a free scan."),
+                     if pay_url else ("We will confirm scope and send a "
+                                      "payment link by email before work begins."
+                                      if clean["tier"] in REQUEST_TIERS else
+                                      "No payment is needed for a free scan.")),
                     ("Scope confirmed.",
                      "We confirm the scope of your app within one "
                      "business day. If the work cannot run as "
@@ -4040,6 +4071,14 @@ class Handler(BaseHTTPRequestHandler):
                 (utcnow(), url, email, grade, score, json.dumps(results)))
             conn.commit()
             conn.close()
+        if email:
+            summary = "\n".join(
+                f"- {f['severity']}: {f['finding']}"
+                for f in ui_findings(findings)) or "- No findings reported"
+            send_resend(email, "Your ShipAudit Lab Surface Scan",
+                        f"Surface Scan result for {url}\n\n"
+                        f"Score: {grade} ({score}/100)\n\n{summary}\n\n"
+                        "This is automated surface evidence, not a security guarantee.")
         log(f"scan finished url={url} grade={grade} score={score} "
             f"findings={len(findings)}")
         self._send_json(200, {"ok": True, "grade": grade, "score": score,

@@ -1,0 +1,7 @@
+.env*
+vercel-env*.txt
+*-ready.txt
+*.pem
+*.key
+__pycache__/
+*.pyc

@@ -21,7 +21,7 @@ function trackEvent(name) {
     if (!sent) fetch('/api/event', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: payload, keepalive: true }).catch(() => {});
   } catch (e) { /* analytics is best-effort only */ }
 }
-async function runScan(url, consent) {
+async function runScan(url, consent, email = '') {
   // Real backend scan: POST /api/scan runs the surface checks server-side.
   // The checklist animates while the request is in flight; the results are
   // whatever the server actually found — or an honest error.
@@ -33,7 +33,7 @@ async function runScan(url, consent) {
     i++;
   }, 1200);
   try {
-    const resp = await fetch('/api/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, consent }) });
+    const resp = await fetch('/api/scan', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url, consent, email }) });
     const result = await resp.json();
     if (!resp.ok || !result.ok) { if (resp.status === 400 && /consent/i.test(result.error || '')) trackEvent('scan_authorization_missing'); throw new Error(result.error || 'scan failed'); }
     trackEvent('scan_started');
@@ -66,10 +66,11 @@ if (scanForm) scanForm.addEventListener('submit', async event => {
   // pressing the button IS the confirmation. The payload is
   // unchanged — consent:true, exactly what the checkbox sent — and
   // the server still refuses any scan whose consent is not true.
+  const scanEmail = (document.querySelector('#scan-email') || {}).value || '';
   const url = rawUrl; const consent = true; button.disabled = true;
   output.innerHTML = `<div class="scan-panel"><div class="scan-panel-head"><span>SURFACE CHECK / CHECKLIST</span><span>IN PROGRESS</span></div><div class="checklist">${checks.map((c,i)=>`<div data-check="${i}"><span>${String(i+1).padStart(2,'0')} / ${c}</span><b>WAITING</b></div>`).join('')}</div></div>`;
   try {
-    const result = await runScan(url, consent);
+    const result = await runScan(url, consent, scanEmail.trim());
     const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const findings = Array.isArray(result.findings) ? result.findings : [];
     const top = findings.slice(0, 3);
@@ -173,4 +174,83 @@ if (dialog) {
       errBox.hidden = false;
     }
     btn.disabled = false; });
+}
+
+// A scan is useful without contact details.  This optional field is inserted
+// beside the existing attestation and is passed to the unchanged scan API only
+// when the visitor asks for a copy.
+if (scanForm && !document.querySelector('#scan-email')) {
+  const emailCopy = document.createElement('label');
+  emailCopy.className = 'scan-email-copy';
+  emailCopy.innerHTML = 'Optional: email me a copy <input id="scan-email" type="email" autocomplete="email" placeholder="you@company.com">';
+  const start = scanForm.querySelector('.scan-start');
+  if (start) scanForm.insertBefore(emailCopy, start);
+}
+
+// Storefront request-first audit fields.  The server remains the authority,
+// but showing these only for the scoped engagements keeps scan intake simple.
+if (dialog) {
+  const form = document.querySelector('#brief-form');
+  const tier = form.elements.tier;
+  const auditOnly = form.querySelector('.audit-only');
+  const deepOnly = form.querySelector('.deep-only');
+  const github = form.elements.github_url;
+  const roe = form.elements.roe_consent;
+  const accounts = form.elements.test_accounts_ready;
+  const setAuditFields = () => {
+    const requestAudit = ['Full Audit', 'Deep Audit'].includes(tier.value);
+    const deepAudit = tier.value === 'Deep Audit';
+    auditOnly.classList.toggle('visible', requestAudit);
+    deepOnly.classList.toggle('visible', deepAudit);
+    github.required = requestAudit;
+    roe.required = requestAudit;
+    accounts.required = deepAudit;
+  };
+  tier.addEventListener('change', setAuditFields);
+  document.querySelectorAll('.brief-trigger').forEach(button =>
+    button.addEventListener('click', () => setTimeout(setAuditFields, 0)));
+  setAuditFields();
+  // Capture phase deliberately replaces the legacy payload with the additive
+  // fields while leaving the existing Deep Scan checkout path untouched.
+  form.addEventListener('submit', async event => {
+    event.preventDefault(); event.stopImmediatePropagation();
+    setAuditFields();
+    const errBox = document.querySelector('#brief-error');
+    const requestAudit = ['Full Audit', 'Deep Audit'].includes(tier.value);
+    if (!form.elements.authorized.checked ||
+        (requestAudit && (!github.value.trim() || !roe.checked)) ||
+        (tier.value === 'Deep Audit' && !accounts.checked)) {
+      errBox.textContent = !form.elements.authorized.checked
+        ? 'Please confirm you own this application or have written authorization to test it.'
+        : 'Complete the required audit fields, including Rules of Engagement consent.';
+      errBox.hidden = false; return;
+    }
+    errBox.hidden = true;
+    const btn = form.querySelector('button[type=submit]'); btn.disabled = true;
+    try {
+      const resp = await fetch('/api/brief', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({
+        name: form.elements.name.value.trim(), email: form.elements.email.value.trim(),
+        url: form.elements.url.value.trim(), tier: tier.value,
+        notes: form.elements.notes.value.trim(), authorized: form.elements.authorized.checked,
+        github_url: github.value.trim(), test_accounts_ready: accounts.checked,
+        roe_consent: roe.checked, fix_pack_interest: form.elements.fix_pack_interest.checked,
+        company_website: form.elements.company_website ? form.elements.company_website.value : ''
+      }) });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || !data.ok) {
+        const message = data.errors ? Object.values(data.errors)[0] : 'Brief rejected.';
+        throw new Error(message);
+      }
+      document.querySelector('#brief-content').hidden = true;
+      document.querySelector('#brief-success').hidden = false;
+      const payBtn = document.querySelector('#brief-pay');
+      // Monitoring is request-first on this storefront wave too: retain its
+      // legacy server wiring for existing clients, but never publish its old
+      // self-serve checkout from this page.
+      const pageRequestFirst = requestAudit || tier.value === 'Monitoring';
+      payBtn.hidden = pageRequestFirst || !data.pay_url;
+      if (!pageRequestFirst && data.pay_url) payBtn.href = data.pay_url;
+    } catch (e) { errBox.textContent = e.message || 'Unable to send your brief.'; errBox.hidden = false; }
+    btn.disabled = false;
+  }, true);
 }
