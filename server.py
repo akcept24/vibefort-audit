@@ -329,6 +329,41 @@ def intake_gate_closed_reason():
             conn.close()
     except Exception as e:
         log(f"intake gate database check failed open: {e!r}")
+    # Delivery-confirmation layer (2026-12-10): the checks above
+    # prove the fulfilment HANDLER is alive, not that reports are
+    # actually landing — the site itself never sees a provider
+    # delivery confirmation (its order events end at DELIVERED).
+    # notifyd, which owns the provider feed, publishes a census of
+    # orders marked DELIVERED whose report delivery is still
+    # unconfirmed (DELIVERY_HEALTH_PATH on its side, this volume's
+    # /data). A FRESH census (<= 900 s old) showing an unconfirmed
+    # issuance older than 24 h closes paid intake: selling more
+    # reports while issued ones cannot be proven delivered is the
+    # failure this layer exists to stop. The file is an abstaining
+    # signal — missing, unparsable or stale means this layer does
+    # not vote (notifyd down/unwired is notifyd's own alarm to
+    # raise, and the layers above still guard); it never votes
+    # closed on data it cannot read.
+    try:
+        health_path = os.environ.get("VF_DELIVERY_HEALTH",
+                                     "/data/delivery-health.json")
+        with open(health_path) as f:
+            health = json.load(f)
+        updated = health.get("updated_at")
+        unconfirmed = health.get("delivered_unconfirmed")
+        oldest = health.get("oldest_unconfirmed_at")
+        if (isinstance(updated, (int, float))
+                and not isinstance(updated, bool)
+                and isinstance(unconfirmed, int)
+                and not isinstance(unconfirmed, bool)
+                and isinstance(oldest, (int, float))
+                and not isinstance(oldest, bool)
+                and time.time() - updated <= 900
+                and unconfirmed > 0
+                and time.time() - oldest > 86400):
+            return "delivery_unconfirmed_backlog"
+    except Exception:
+        pass
     return None
 
 

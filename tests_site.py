@@ -8278,6 +8278,53 @@ _c.close()
 check("GATE-P11 old queued request for PAID order closes intake",
       _p11_reason == "fulfilment_queue_stuck")
 
+# Delivery-confirmation layer pins (2026-12-10): notifyd publishes a
+# census of DELIVERED orders whose report delivery the provider never
+# confirmed; a fresh census with a day-old unconfirmed issuance closes
+# paid intake, every unreadable/stale/young shape abstains.
+import json as _jsonDH
+_dh_dir = _tmpDBP.mkdtemp(prefix="dh-")
+_dh_path = os.path.join(_dh_dir, "delivery-health.json")
+_old_dh = os.environ.get("VF_DELIVERY_HEALTH")
+os.environ["VF_DELIVERY_HEALTH"] = _dh_path
+with open(_gate_hb, "w") as _f:
+    _f.write(str(int(time.time())))
+_now_dh = time.time()
+with open(_dh_path, "w") as _f:
+    _jsonDH.dump({"updated_at": _now_dh, "delivered_unconfirmed": 0,
+                  "oldest_unconfirmed_at": None, "orders": []}, _f)
+check("GATE-P12 fresh census with zero unconfirmed leaves intake open",
+      S.intake_gate_closed_reason() is None)
+with open(_dh_path, "w") as _f:
+    _jsonDH.dump({"updated_at": _now_dh, "delivered_unconfirmed": 2,
+                  "oldest_unconfirmed_at": _now_dh - 90000,
+                  "orders": [4242, 4243]}, _f)
+check("GATE-P13 fresh census with day-old unconfirmed issuance closes intake",
+      S.intake_gate_closed_reason() == "delivery_unconfirmed_backlog")
+with open(_dh_path, "w") as _f:
+    _jsonDH.dump({"updated_at": _now_dh, "delivered_unconfirmed": 1,
+                  "oldest_unconfirmed_at": _now_dh - 3600,
+                  "orders": [4244]}, _f)
+check("GATE-P14 fresh census with young unconfirmed issuance leaves intake open",
+      S.intake_gate_closed_reason() is None)
+with open(_dh_path, "w") as _f:
+    _jsonDH.dump({"updated_at": _now_dh - 2000, "delivered_unconfirmed": 5,
+                  "oldest_unconfirmed_at": _now_dh - 999999,
+                  "orders": [4245]}, _f)
+check("GATE-P15 stale census abstains even with old unconfirmed issuances",
+      S.intake_gate_closed_reason() is None)
+with open(_dh_path, "w") as _f:
+    _f.write("this is not json")
+check("GATE-P16 unparsable census abstains",
+      S.intake_gate_closed_reason() is None)
+os.unlink(_dh_path)
+check("GATE-P17 missing census abstains",
+      S.intake_gate_closed_reason() is None)
+if _old_dh is None:
+    os.environ.pop("VF_DELIVERY_HEALTH", None)
+else:
+    os.environ["VF_DELIVERY_HEALTH"] = _old_dh
+
 # STOREFRONT replacement: Full and Deep Audit return as request-first
 # products, never Stripe-bound checkout products. Quick Audit remains retired.
 _tierdown_retired = ("Quick Audit",)
